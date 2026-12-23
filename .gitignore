@@ -1,9 +1,6 @@
 # Build output (attach build\ contents to a GitHub Release instead)
 build/
 
-AGENTS.md
-.roorules
-
 
 # Third-party binaries: downloaded by fetch-deps.ps1
 deps/BepInEx/
