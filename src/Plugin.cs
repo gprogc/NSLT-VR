@@ -38,6 +38,8 @@ namespace NSLTVR
         internal static ConfigEntry<bool> KeepGamePitch;
         internal static ConfigEntry<YawFollowMode> YawMode;
         internal static ConfigEntry<float> SnapAngle;
+        internal static ConfigEntry<int> EyeMSAA;
+        internal static ConfigEntry<string> EyeAntiAliasing;
         internal static ConfigEntry<float> YawSharpness;
         internal static ConfigEntry<float> PositionSharpness;
         // Zoom
@@ -93,7 +95,7 @@ namespace NSLTVR
             DesktopView = Config.Bind("General", "DesktopView", DesktopViewMode.Mirror,
                 "Mirror = monitor shows the headset view (fastest). Spectator = monitor shows the normal flat game camera + HUD (costs an extra scene render).");
 
-            WorldScale = Config.Bind("Camera", "WorldScale", 15.0f, "Multiplier for virtual IPD and HMD positional movement. Higher values shrink the world into a miniature diorama with stronger 3D depth.");
+            WorldScale = Config.Bind("Camera", "WorldScale", 12.0f, "Multiplier for virtual IPD and HMD positional movement. Higher values shrink the world into a miniature diorama with stronger 3D depth.");
             CameraForwardOffset = Config.Bind("Camera", "CameraForwardOffset", 0.0f, "Distance in meters to push the VR camera rig closer to Lucky along the game camera's forward vector.");
             OffsetBack = Config.Bind("Camera", "OffsetBack", 0.0f, "Extra distance (game units) to pull the VR viewpoint back from the game camera.");
             OffsetUp = Config.Bind("Camera", "OffsetUp", 0.0f, "Extra height (game units) to raise the VR viewpoint above the game camera.");
@@ -101,6 +103,8 @@ namespace NSLTVR
             YawMode = Config.Bind("Camera", "YawMode", YawFollowMode.Snap,
                 "Smooth = follow smoothly. Snap = manual right-stick snap turns only (no auto-rotation). Fixed = automatic level snap turns only (no manual rotation).");
             SnapAngle = Config.Bind("Camera", "SnapAngle", 30f, "Degrees per snap step. Applies to both Snap (manual right-stick) and Fixed (automatic) yaw modes.");
+            EyeMSAA = Config.Bind("Camera", "EyeMSAA", 1, new ConfigDescription("MSAA sample count for VR eye textures (1 = Off, 2 = 2x, 4 = 4x, 8 = 8x)", new AcceptableValueList<int>(1, 2, 4, 8)));
+            EyeAntiAliasing = Config.Bind("Camera", "EyeAntiAliasing", "Off", new ConfigDescription("Post-process anti-aliasing mode on VR eye cameras", new AcceptableValueList<string>("Off", "FXAA1PresetA", "FXAA1PresetB", "FXAA2", "FXAA3Console", "NFAA", "SSAA", "DLAA")));
             YawSharpness = Config.Bind("Camera", "YawSharpness", 6f, "How quickly Smooth yaw catches up (higher = snappier, 0 = instant).");
             PositionSharpness = Config.Bind("Camera", "PositionSharpness", 12f, "How quickly the viewpoint catches up to the game camera (higher = tighter, 0 = instant). Smooths out camera shake.");
 

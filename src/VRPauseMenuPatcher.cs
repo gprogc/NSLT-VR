@@ -42,10 +42,14 @@ namespace NSLTVR
         private UIButton _cameraModeButton;
         private UIButton _snapAngleButton;
         private UIButton _desktopViewButton;
+        private UIButton _renderScaleButton;
+        private UIButton _antiAliasingButton;
         private TextMeshPro _worldScaleLabel;
         private TextMeshPro _cameraModeLabel;
         private TextMeshPro _snapAngleLabel;
         private TextMeshPro _desktopViewLabel;
+        private TextMeshPro _renderScaleLabel;
+        private TextMeshPro _antiAliasingLabel;
         
         // World Scale preset values for interactive selector
         private static readonly float[] worldScalePresets = { 1f, 3f, 5f, 8f, 10f, 12f, 15f, 20f, 25f };
@@ -62,6 +66,14 @@ namespace NSLTVR
         // Desktop View preset values for interactive selector
         private static readonly DesktopViewMode[] desktopViewPresets = { DesktopViewMode.Mirror, DesktopViewMode.Spectator };
         private int _currentDesktopViewPresetIndex = 0; // Default to Mirror (index 0)
+
+        // Render Scale preset values for interactive selector
+        private static readonly float[] renderScalePresets = { 0.6f, 0.8f, 1.0f, 1.2f, 1.4f, 1.5f };
+        private int _currentRenderScalePresetIndex = 1; // Default to 1.0x (index 1)
+
+        // Anti-Aliasing preset values for interactive selector
+        private static readonly string[] antiAliasingPresets = { "Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA", "DLAA" };
+        private int _currentAntiAliasingPresetIndex = 2; // Default to FXAA3Console (index 2)
         
         // Original pause menu buttons to restore when closing sub-menu
         internal List<UIButton> _originalPauseMenuButtons = new List<UIButton>();
@@ -829,6 +841,106 @@ namespace NSLTVR
             _vrSubmenuButtons.Add(desktopViewBtn);
             _desktopViewButton = desktopViewBtn;
 
+            // Create Render Scale button by cloning _vrOptionsButton.gameObject
+            UIButton renderScaleBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
+            renderScaleBtn.name = "VRRenderScaleButton";
+            renderScaleBtn.gameObject.SetActive(true);
+            
+            // Clear I2.Loc components and onClick listeners
+            var allComponents5 = renderScaleBtn.GetComponentsInChildren<Component>(true);
+            foreach (var comp in allComponents5)
+            {
+                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
+                {
+                    Destroy(comp);
+                }
+            }
+            
+            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
+            var labelKeepers5 = renderScaleBtn.GetComponents<VRButtonLabelKeeper>();
+            foreach (var keeper in labelKeepers5)
+            {
+                Destroy(keeper);
+            }
+            
+            Button unityBtn5 = renderScaleBtn.GetComponent<Button>();
+            if (unityBtn5 != null)
+            {
+                unityBtn5.onClick.RemoveAllListeners();
+                unityBtn5.onClick.AddListener(() => CycleRenderScale());
+            }
+
+            // Update label to show current Render Scale value
+            FieldInfo buttonLabelField5 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (buttonLabelField5 != null)
+            {
+                _renderScaleLabel = buttonLabelField5.GetValue(renderScaleBtn) as TextMeshPro;
+                if (_renderScaleLabel != null)
+                {
+                    _renderScaleLabel.text = FormatRenderScaleLabel(Plugin.EyeResolutionScale.Value);
+                    _renderScaleLabel.ForceMeshUpdate();
+                }
+            }
+
+            // Add VRButtonLabelKeeper with custom target label for Render Scale
+            VRButtonLabelKeeper renderScaleKeeper = renderScaleBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
+            renderScaleKeeper.TargetLabel = FormatRenderScaleLabel(Plugin.EyeResolutionScale.Value);
+
+            // Insert into UIList (after Desktop View button)
+            listObjects.Add(renderScaleBtn.gameObject);
+            _vrSubmenuButtons.Add(renderScaleBtn);
+            _renderScaleButton = renderScaleBtn;
+
+            // Create Anti-Aliasing button by cloning _vrOptionsButton.gameObject
+            UIButton antiAliasingBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
+            antiAliasingBtn.name = "VRAntiAliasingButton";
+            antiAliasingBtn.gameObject.SetActive(true);
+            
+            // Clear I2.Loc components and onClick listeners
+            var allComponents7 = antiAliasingBtn.GetComponentsInChildren<Component>(true);
+            foreach (var comp in allComponents7)
+            {
+                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
+                {
+                    Destroy(comp);
+                }
+            }
+            
+            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
+            var labelKeepers7 = antiAliasingBtn.GetComponents<VRButtonLabelKeeper>();
+            foreach (var keeper in labelKeepers7)
+            {
+                Destroy(keeper);
+            }
+            
+            Button unityBtn7 = antiAliasingBtn.GetComponent<Button>();
+            if (unityBtn7 != null)
+            {
+                unityBtn7.onClick.RemoveAllListeners();
+                unityBtn7.onClick.AddListener(() => CycleAntiAliasing());
+            }
+
+            // Update label to show current Anti-Aliasing value
+            FieldInfo buttonLabelField7 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (buttonLabelField7 != null)
+            {
+                _antiAliasingLabel = buttonLabelField7.GetValue(antiAliasingBtn) as TextMeshPro;
+                if (_antiAliasingLabel != null)
+                {
+                    _antiAliasingLabel.text = FormatAntiAliasingLabel(Plugin.EyeAntiAliasing.Value);
+                    _antiAliasingLabel.ForceMeshUpdate();
+                }
+            }
+
+            // Add VRButtonLabelKeeper with custom target label for Anti-Aliasing
+            VRButtonLabelKeeper antiAliasingKeeper = antiAliasingBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
+            antiAliasingKeeper.TargetLabel = FormatAntiAliasingLabel(Plugin.EyeAntiAliasing.Value);
+
+            // Insert into UIList
+            listObjects.Add(antiAliasingBtn.gameObject);
+            _vrSubmenuButtons.Add(antiAliasingBtn);
+            _antiAliasingButton = antiAliasingBtn;
+
             // Call DoLayout() to reposition all buttons
             MethodInfo doLayoutMethod = typeof(UIList).GetMethod("DoLayout", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             if (doLayoutMethod != null)
@@ -1440,6 +1552,130 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Cycles the Render Scale value forward through presets and updates the label.
+        /// </summary>
+        internal void CycleRenderScale()
+        {
+            // Find current preset index or default to nearest
+            float current = Plugin.EyeResolutionScale.Value;
+            int closestIndex = 0;
+            float minDiff = float.MaxValue;
+            for (int i = 0; i < renderScalePresets.Length; i++)
+            {
+                float diff = Mathf.Abs(renderScalePresets[i] - current);
+                if (diff < minDiff)
+                {
+                    minDiff = diff;
+                    closestIndex = i;
+                }
+            }
+            
+            // Move to next preset (wrap around)
+            _currentRenderScalePresetIndex = (closestIndex + 1) % renderScalePresets.Length;
+            float newValue = renderScalePresets[_currentRenderScalePresetIndex];
+            
+            Plugin.EyeResolutionScale.Value = newValue;
+            
+            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
+            string newLabel = FormatRenderScaleLabel(newValue);
+            
+            // Update VRButtonLabelKeeper target
+            if (_renderScaleButton != null)
+            {
+                var keeper = _renderScaleButton.GetComponent<VRButtonLabelKeeper>();
+                if (keeper != null)
+                {
+                    keeper.TargetLabel = newLabel;
+                }
+                
+                // Also update the TextMeshPro component directly for immediate visual feedback
+                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (buttonLabelField != null)
+                {
+                    TextMeshPro label = buttonLabelField.GetValue(_renderScaleButton) as TextMeshPro;
+                    if (label != null)
+                    {
+                        label.text = newLabel;
+                        label.ForceMeshUpdate();
+                    }
+                }
+                
+                // Also check for any Text components in children
+                var textComponents = _renderScaleButton.GetComponentsInChildren<Text>(true);
+                foreach (var txt in textComponents)
+                {
+                    if (txt != null && txt.text.Contains("Render Scale"))
+                    {
+                        txt.text = newLabel;
+                    }
+                }
+            }
+            
+            OnVRSettingChanged("Render Scale", newValue.ToString());
+        }
+
+        /// <summary>
+        /// Cycles the Anti-Aliasing value forward through presets and updates the label.
+        /// </summary>
+        internal void CycleAntiAliasing()
+        {
+            // Find current preset index or default to nearest (case-insensitive match)
+            string current = Plugin.EyeAntiAliasing.Value;
+            int closestIndex = 2; // Default to FXAA3Console if unrecognized
+            for (int i = 0; i < antiAliasingPresets.Length; i++)
+            {
+                if (string.Equals(antiAliasingPresets[i], current, StringComparison.OrdinalIgnoreCase))
+                {
+                    closestIndex = i;
+                    break;
+                }
+            }
+            
+            // Move to next preset (wrap around)
+            _currentAntiAliasingPresetIndex = (closestIndex + 1) % antiAliasingPresets.Length;
+            string newValue = antiAliasingPresets[_currentAntiAliasingPresetIndex];
+            
+            Plugin.EyeAntiAliasing.Value = newValue;
+            
+            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
+            string newLabel = FormatAntiAliasingLabel(newValue);
+            
+            // Update VRButtonLabelKeeper target
+            if (_antiAliasingButton != null)
+            {
+                var keeper = _antiAliasingButton.GetComponent<VRButtonLabelKeeper>();
+                if (keeper != null)
+                {
+                    keeper.TargetLabel = newLabel;
+                }
+                
+                // Also update the TextMeshPro component directly for immediate visual feedback
+                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (buttonLabelField != null)
+                {
+                    TextMeshPro label = buttonLabelField.GetValue(_antiAliasingButton) as TextMeshPro;
+                    if (label != null)
+                    {
+                        label.text = newLabel;
+                        label.ForceMeshUpdate();
+                    }
+                }
+                
+                // Also check for any Text components in children
+                var textComponents = _antiAliasingButton.GetComponentsInChildren<Text>(true);
+                foreach (var txt in textComponents)
+                {
+                    if (txt != null && txt.text.Contains("Anti-Aliasing"))
+                    {
+                        txt.text = newLabel;
+                    }
+                }
+            }
+            
+            OnVRSettingChanged("Anti-Aliasing", newValue);
+        }
+
+        /// <summary>
         /// Increases the World Scale value through presets and updates the label.
         /// </summary>
         internal void IncrementWorldScale()
@@ -1570,6 +1806,24 @@ namespace NSLTVR
                 default:
                     return "Desktop View: Mirror";
             }
+        }
+
+        /// <summary>
+        /// Formats the Render Scale label for display on the button.
+        /// Example: "Render Scale: < 1x >", "Render Scale: < 1.2x >"
+        /// </summary>
+        private string FormatRenderScaleLabel(float scale)
+        {
+            return "Render Scale: < " + scale.ToString("0.##") + "x >";
+        }
+
+        /// <summary>
+        /// Formats the Anti-Aliasing label for display on the button.
+        /// Example: "Anti-Aliasing: < FXAA3Console >"
+        /// </summary>
+        private string FormatAntiAliasingLabel(string mode)
+        {
+            return "Anti-Aliasing: < " + mode + " >";
         }
 
         /// <summary>
@@ -1790,6 +2044,8 @@ namespace NSLTVR
                                 currentText.IndexOf("Camera Mode", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Snap Angle", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Desktop View", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                currentText.IndexOf("Render Scale", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                currentText.IndexOf("Anti-Aliasing", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 // Only assign if text is actually different to prevent mesh rebuilds/jitter
@@ -1988,6 +2244,20 @@ namespace NSLTVR
                 if (__instance.gameObject.name == "VRDesktopViewButton")
                 {
                     manager.CycleDesktopView();
+                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                }
+                
+                // Check if this is the Render Scale button - handle it specially before generic blocking
+                if (__instance.gameObject.name == "VRRenderScaleButton")
+                {
+                    manager.CycleRenderScale();
+                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                }
+                
+                // Check if this is the Anti-Aliasing button - handle it specially before generic blocking
+                if (__instance.gameObject.name == "VRAntiAliasingButton")
+                {
+                    manager.CycleAntiAliasing();
                     return true; // Allow native UIButton.OnClick() to play SFXOnClick
                 }
                 

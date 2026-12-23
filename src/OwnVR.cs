@@ -172,9 +172,13 @@ namespace NSLTVR
             for (int i = 0; i < 2; i++)
             {
                 var eye = i == 0 ? EVREye.Eye_Left : EVREye.Eye_Right;
-                _rt[i] = new RenderTexture((int)w, (int)h, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
+                int targetMsaa = Mathf.ClosestPowerOfTwo(Mathf.Clamp(Plugin.EyeMSAA.Value, 1, 8));
+                float resScale = Mathf.Clamp(Plugin.EyeResolutionScale.Value, 0.5f, 2.5f);
+                int targetW = Mathf.Max(64, Mathf.RoundToInt(w * resScale));
+                int targetH = Mathf.Max(64, Mathf.RoundToInt(h * resScale));
+                _rt[i] = new RenderTexture(targetW, targetH, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
                 _rt[i].name = "NSLTVR_Own" + eye;
-                _rt[i].antiAliasing = 1;
+                _rt[i].antiAliasing = targetMsaa;
                 _rt[i].Create();
                 s_tex[i] = _rt[i].GetNativeTexturePtr();
 
@@ -184,6 +188,7 @@ namespace NSLTVR
                 c.enabled = false;               // rendered manually
                 c.stereoTargetEye = StereoTargetEyeMask.None;
                 c.targetTexture = _rt[i];
+                c.allowMSAA = (targetMsaa > 1);
                 c.nearClipPlane = 0.05f;
                 go.AddComponent<OwnOpaqueGrab>();   // per-eye scene copy for water/glass refraction
                 _eyes[i] = c;
@@ -599,6 +604,41 @@ namespace NSLTVR
         {
             if (!_ok || s_quitting) return;
             
+            // Check if MSAA or resolution scale setting changed and recreate textures if needed
+            int targetMsaa = Mathf.ClosestPowerOfTwo(Mathf.Clamp(Plugin.EyeMSAA.Value, 1, 8));
+            float resScale = Mathf.Clamp(Plugin.EyeResolutionScale.Value, 0.5f, 2.5f);
+            uint w = 0, h = 0;
+            OpenVR.System.GetRecommendedRenderTargetSize(ref w, ref h);
+            int targetW = Mathf.Max(64, Mathf.RoundToInt(w * resScale));
+            int targetH = Mathf.Max(64, Mathf.RoundToInt(h * resScale));
+            
+            if (_rt[0] == null || _rt[0].width != targetW || _rt[0].height != targetH || _rt[0].antiAliasing != targetMsaa)
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    if (_rt[i] != null)
+                    {
+                        _rt[i].Release();
+                        Destroy(_rt[i]);
+                    }
+                    
+                    var eye = i == 0 ? EVREye.Eye_Left : EVREye.Eye_Right;
+                    _rt[i] = new RenderTexture(targetW, targetH, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
+                    _rt[i].name = "NSLTVR_Own" + eye;
+                    _rt[i].antiAliasing = targetMsaa;
+                    _rt[i].Create();
+                    s_tex[i] = _rt[i].GetNativeTexturePtr();
+                    
+                    if (_eyes[i] != null)
+                    {
+                        _eyes[i].targetTexture = _rt[i];
+                        _eyes[i].allowMSAA = (targetMsaa > 1);
+                    }
+                }
+                
+                Plugin.Log.LogInfo("OWNVR: Recreated eye textures with MSAA " + targetMsaa + " at " + targetW + "x" + targetH);
+            }
+            
             OpenVR.Compositor.GetLastPoses(_render, _game);
             Vector3 headPos = Vector3.zero;
             Quaternion headRot = Quaternion.identity;
@@ -1004,6 +1044,53 @@ namespace NSLTVR
                     Color bg = _game3d.backgroundColor; bg.a = 1f; c.backgroundColor = bg;
                     c.farClipPlane = _game3d.farClipPlane;
                     c.depthTextureMode = _game3d.depthTextureMode;   // water/shiny shaders read the depth texture
+                    
+                    // Sync UnityStandardAssets.ImageEffects.Antialiasing from game camera to eye cameras via reflection
+                    var srcAa = _game3d.GetComponent("Antialiasing");
+                    if (srcAa != null)
+                    {
+                        var eyeAa = c.GetComponent("Antialiasing");
+                        if (eyeAa == null)
+                        {
+                            eyeAa = c.gameObject.AddComponent(srcAa.GetType());
+                            // Copy all instance field values from source to eye component
+                            var srcType = srcAa.GetType();
+                            var fields = srcType.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                            foreach (var field in fields)
+                            {
+                                try
+                                {
+                                    field.SetValue(eyeAa, field.GetValue(srcAa));
+                                }
+                                catch { }
+                            }
+                        }
+                        
+                        // Apply EyeAntiAliasing setting
+                        string aaMode = Plugin.EyeAntiAliasing.Value;
+                        if (string.Equals(aaMode, "Off", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var enabledField = eyeAa.GetType().GetField("enabled");
+                            if (enabledField != null) enabledField.SetValue(eyeAa, false);
+                        }
+                        else
+                        {
+                            var enabledField = eyeAa.GetType().GetField("enabled");
+                            if (enabledField != null) enabledField.SetValue(eyeAa, true);
+                            
+                            // Set the mode enum field
+                            var modeField = eyeAa.GetType().GetField("mode");
+                            if (modeField != null)
+                            {
+                                try
+                                {
+                                    var modeValue = Enum.Parse(modeField.FieldType, aaMode, true);
+                                    modeField.SetValue(eyeAa, modeValue);
+                                }
+                                catch { }
+                            }
+                        }
+                    }
                 }
                 else
                 {
