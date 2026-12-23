@@ -32,6 +32,7 @@ namespace NSLTVR
         internal static ConfigEntry<DesktopViewMode> DesktopView;
         // Camera
         internal static ConfigEntry<float> WorldScale;
+        internal static ConfigEntry<float> CameraForwardOffset;
         internal static ConfigEntry<float> OffsetBack;
         internal static ConfigEntry<float> OffsetUp;
         internal static ConfigEntry<bool> KeepGamePitch;
@@ -39,6 +40,11 @@ namespace NSLTVR
         internal static ConfigEntry<float> SnapAngle;
         internal static ConfigEntry<float> YawSharpness;
         internal static ConfigEntry<float> PositionSharpness;
+        // Zoom
+        internal static ConfigEntry<float> ZoomSpeed;
+        internal static ConfigEntry<float> ZoomMinDistance;
+        internal static ConfigEntry<float> ZoomMaxDistance;
+		internal static ConfigEntry<float> ZoomDefaultDistance;
         // UI
         internal static ConfigEntry<float> UiDistance;
         internal static ConfigEntry<float> UiWidth;
@@ -87,15 +93,21 @@ namespace NSLTVR
             DesktopView = Config.Bind("General", "DesktopView", DesktopViewMode.Mirror,
                 "Mirror = monitor shows the headset view (fastest). Spectator = monitor shows the normal flat game camera + HUD (costs an extra scene render).");
 
-            WorldScale = Config.Bind("Camera", "WorldScale", 1.0f, "Size of you relative to the world. Bigger = the world looks more like a miniature diorama. Hotkeys adjust it live.");
+            WorldScale = Config.Bind("Camera", "WorldScale", 15.0f, "Multiplier for virtual IPD and HMD positional movement. Higher values shrink the world into a miniature diorama with stronger 3D depth.");
+            CameraForwardOffset = Config.Bind("Camera", "CameraForwardOffset", 0.0f, "Distance in meters to push the VR camera rig closer to Lucky along the game camera's forward vector.");
             OffsetBack = Config.Bind("Camera", "OffsetBack", 0.0f, "Extra distance (game units) to pull the VR viewpoint back from the game camera.");
             OffsetUp = Config.Bind("Camera", "OffsetUp", 0.0f, "Extra height (game units) to raise the VR viewpoint above the game camera.");
             KeepGamePitch = Config.Bind("Camera", "KeepGamePitch", false, "Follow the game camera's up/down tilt. Off (recommended) keeps the horizon level; you look down at Lucky yourself.");
-            YawMode = Config.Bind("Camera", "YawMode", YawFollowMode.Smooth,
-                "How the view turns when the game camera orbits. Smooth = follow smoothly. Snap = turn in steps (comfort). Fixed = never turn (use your head / recenter).");
-            SnapAngle = Config.Bind("Camera", "SnapAngle", 30f, "Degrees per step in Snap yaw mode.");
+            YawMode = Config.Bind("Camera", "YawMode", YawFollowMode.Snap,
+                "Smooth = follow smoothly. Snap = manual right-stick snap turns only (no auto-rotation). Fixed = automatic level snap turns only (no manual rotation).");
+            SnapAngle = Config.Bind("Camera", "SnapAngle", 30f, "Degrees per snap step. Applies to both Snap (manual right-stick) and Fixed (automatic) yaw modes.");
             YawSharpness = Config.Bind("Camera", "YawSharpness", 6f, "How quickly Smooth yaw catches up (higher = snappier, 0 = instant).");
             PositionSharpness = Config.Bind("Camera", "PositionSharpness", 12f, "How quickly the viewpoint catches up to the game camera (higher = tighter, 0 = instant). Smooths out camera shake.");
+
+            ZoomSpeed = Config.Bind("Camera", "ZoomSpeed", 20f, "Speed of zoom when holding L3 and moving right stick up/down.");
+            ZoomMinDistance = Config.Bind("Camera", "ZoomMinDistance", 2f, "Minimum zoom distance (closest to character).");
+            ZoomMaxDistance = Config.Bind("Camera", "ZoomMaxDistance", 30f, "Maximum zoom distance (farthest from character).");
+			ZoomDefaultDistance = Config.Bind("VR", "ZoomDefaultDistance", 10f, "Starting camera distance from Lucky when entering a level.");
 
             UiDistance = Config.Bind("UI", "Distance", 1.4f, "Distance of the floating HUD/menu panel from your head (meters, before world scale).");
             UiWidth = Config.Bind("UI", "Width", 1.6f, "Width of the floating HUD/menu panel (meters, before world scale).");
