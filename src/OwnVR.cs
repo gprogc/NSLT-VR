@@ -348,7 +348,6 @@ namespace NSLTVR
                 _rigYawInit = false;
 				_hasLastTargetYaw = false;
 				_manualSnapOffset = 0f;
-                Plugin.Log.LogInfo("OWNVR YawMode -> " + next);
             }
             if (Environment.GetEnvironmentVariable("NSLTVR_DIALOGTEST") != null && Input.GetKeyDown(KeyCode.F5))
             {
@@ -559,7 +558,6 @@ namespace NSLTVR
                                 if (tr != null && Vector3.Distance(tr.position, camPos) > 1.5f)
                                 {
                                     _lucky = tr;
-                                    Plugin.Log.LogInfo("OWNVR locked orbit pivot onto: " + tr.name + " (via Cinemachine " + targetName + ")");
                                     return _lucky;
                                 }
                             }
@@ -575,7 +573,6 @@ namespace NSLTVR
                             if (tr != null && tr.root != _game3d.transform.root && Vector3.Distance(tr.position, camPos) > 1.5f)
                             {
                                 _lucky = tr;
-                                Plugin.Log.LogInfo("OWNVR locked orbit pivot onto: " + tr.name + " (via " + comp.GetType().Name + "." + f.Name + ")");
                                 return _lucky;
                             }
                         }
@@ -591,7 +588,6 @@ namespace NSLTVR
                     if (_game3d == null || Vector3.Distance(tr.position, _game3d.transform.position) > 1.5f)
                     {
                         _lucky = tr;
-                        Plugin.Log.LogInfo("OWNVR locked orbit pivot onto: " + tr.name + " (scene search)");
                         return _lucky;
                     }
                 }
@@ -635,8 +631,6 @@ namespace NSLTVR
                         _eyes[i].allowMSAA = (targetMsaa > 1);
                     }
                 }
-                
-                Plugin.Log.LogInfo("OWNVR: Recreated eye textures with MSAA " + targetMsaa + " at " + targetW + "x" + targetH);
             }
             
             OpenVR.Compositor.GetLastPoses(_render, _game);
