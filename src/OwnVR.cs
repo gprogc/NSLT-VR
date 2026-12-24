@@ -66,6 +66,21 @@ namespace NSLTVR
         private static System.Reflection.FieldInfo _fcOrbitField;
         private static System.Reflection.FieldInfo _fcPitchField;
 
+        // Cached Antialiasing reflection fields to avoid per-frame GetComponent/GetFields overhead
+        private Component _cachedSrcAa = null;
+        private Component _cachedEyeAaL = null;
+        private Component _cachedEyeAaR = null;
+        private System.Reflection.FieldInfo[] _cachedAaFields = null;
+        private System.Reflection.FieldInfo _cachedEnabledField = null;
+        private System.Reflection.FieldInfo _cachedModeField = null;
+        private bool _aaComponentsCached = false;
+        
+        // Debounce/cooldown for RenderTexture recreation to prevent rapid changes
+        private float _lastRtRecreateTime = -100f;
+        private int _lastRtWidth = 0, _lastRtHeight = 0;
+        private int _lastRtMsaa = 0;
+        private const float RT_RECREATE_COOLDOWN = 0.5f; // 500ms cooldown between recreations
+
         private static void EnsureCameraInvertReflection()
         {
             if (_camInvertLookedUp) return;
@@ -255,7 +270,8 @@ namespace NSLTVR
                 {
                     if (s_overlay != 0 && OpenVR.Overlay != null)
                     {
-                        var ot = new Texture_t { handle = s_uiTexPtr, eType = ETextureType.DirectX, eColorSpace = EColorSpace.Auto };
+                        // Match Unity's active color space to prevent color artifacts
+                        var ot = new Texture_t { handle = s_uiTexPtr, eType = ETextureType.DirectX, eColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear ? EColorSpace.Linear : EColorSpace.Gamma };
                         OpenVR.Overlay.SetOverlayTexture(s_overlay, ref ot);
                     }
                 }
@@ -331,10 +347,22 @@ namespace NSLTVR
                 }
                 if (best != null && best != _game3d)
                 {
+                    // Restore culling mask from previous camera before switching
+                    if (_game3d != null && _desktopMirrored)
+                    {
+                        _game3d.cullingMask = _origCullingMask;
+                        _desktopMirrored = false;
+                    }
+                    
                     _game3d = best;
                     _origCullingMask = best.cullingMask;
                     _origClearFlags = best.clearFlags;
-                    _desktopMirrored = Plugin.DesktopView.Value == DesktopViewMode.Mirror;
+                    
+                    // Reset cached Antialiasing components when game camera changes
+                    _aaComponentsCached = false;
+                    _cachedSrcAa = null;
+                    _cachedEyeAaL = null;
+                    _cachedEyeAaR = null;
                 }
                 ScanUi();
                 KeepOverlayOffDesktop();
@@ -608,14 +636,37 @@ namespace NSLTVR
             int targetW = Mathf.Max(64, Mathf.RoundToInt(w * resScale));
             int targetH = Mathf.Max(64, Mathf.RoundToInt(h * resScale));
             
-            if (_rt[0] == null || _rt[0].width != targetW || _rt[0].height != targetH || _rt[0].antiAliasing != targetMsaa)
+            // Debounce: only recreate if settings changed AND cooldown has passed
+            // Check both eyes for null, dimension mismatch, or MSAA mismatch
+            bool needsRecreate = (_rt[0] == null || _rt[1] == null ||
+                                  _rt[0].width != targetW || _rt[1].width != targetW ||
+                                  _rt[0].height != targetH || _rt[1].height != targetH ||
+                                  _rt[0].antiAliasing != targetMsaa || _rt[1].antiAliasing != targetMsaa ||
+                                  _lastRtWidth != targetW || _lastRtHeight != targetH || _lastRtMsaa != targetMsaa);
+            float now = Time.realtimeSinceStartup;
+            bool cooldownPassed = (now - _lastRtRecreateTime) >= RT_RECREATE_COOLDOWN;
+            
+            if (needsRecreate && cooldownPassed)
             {
+                // Update tracking fields before recreation
+                _lastRtWidth = targetW;
+                _lastRtHeight = targetH;
+                _lastRtMsaa = targetMsaa;
+                _lastRtRecreateTime = now;
+                
                 for (int i = 0; i < 2; i++)
                 {
+                    // Detach eye camera targetTexture before releasing/destroying old render texture
+                    if (_eyes[i] != null && _rt[i] != null)
+                    {
+                        _eyes[i].targetTexture = null;
+                    }
+                    
                     if (_rt[i] != null)
                     {
                         _rt[i].Release();
                         Destroy(_rt[i]);
+                        _rt[i] = null;
                     }
                     
                     var eye = i == 0 ? EVREye.Eye_Left : EVREye.Eye_Right;
@@ -631,6 +682,8 @@ namespace NSLTVR
                         _eyes[i].allowMSAA = (targetMsaa > 1);
                     }
                 }
+                
+                Plugin.Log.LogInfo(string.Format("OWNVR: recreated eye textures at {0}x{1} MSAA={2} (cooldown={3}s)", targetW, targetH, targetMsaa, RT_RECREATE_COOLDOWN));
             }
             
             OpenVR.Compositor.GetLastPoses(_render, _game);
@@ -651,13 +704,7 @@ namespace NSLTVR
                 Transform lucky = GetLuckyTransform();
 
                 // Both stick clicks recenter VR view (handled in VRInputManager.Update)
-                // Keyboard Recenter key also works
-                if (Input.GetKeyDown(Plugin.KeyRecenter.Value))
-                {
-                    _rigYawInit = false;
-                    _hasLastTargetYaw = false;
-                    _manualSnapOffset = 0f;
-                }
+                // Keyboard Recenter key is handled in Update() to avoid duplication
 
                 if (!_rigYawInit || !_hasLastTargetYaw)
                 {
@@ -807,6 +854,20 @@ namespace NSLTVR
 
         private static void UpdateLoadingScreenBackground(TransitionOverlayMode mode)
         {
+            // Prune destroyed/null entries from cache to prevent memory leaks
+            var keysToRemove = new List<UnityEngine.UI.Graphic>();
+            foreach (var kvp in _loadingScreenGraphicCache)
+            {
+                if (kvp.Key == null)
+                {
+                    keysToRemove.Add(kvp.Key);
+                }
+            }
+            foreach (var key in keysToRemove)
+            {
+                _loadingScreenGraphicCache.Remove(key);
+            }
+
             // Process UiLoadingScreen
             var ls = Playful.SuperLucky.Ui.UiLoadingScreen.Instance;
             if (ls != null)
@@ -835,8 +896,12 @@ namespace NSLTVR
                     }
                     else // Opaque
                     {
+                        // Only set alpha if it's not already 1 to avoid clobbering unexpectedly
+                        if (g.canvasRenderer.GetAlpha() != 1f)
+                        {
+                            g.canvasRenderer.SetAlpha(1f);
+                        }
                         g.enabled = initialEnabled;
-                        g.canvasRenderer.SetAlpha(1f);
                     }
                 }
             }
@@ -868,10 +933,20 @@ namespace NSLTVR
 
                     if (mode == TransitionOverlayMode.Opaque)
                     {
+                        // Only set alpha if it's not already 1 to avoid clobbering unexpectedly
+                        if (g.canvasRenderer.GetAlpha() != 1f)
+                        {
+                            g.canvasRenderer.SetAlpha(1f);
+                        }
                         g.enabled = initialEnabled;
-                        g.canvasRenderer.SetAlpha(1f);
                     }
-                    else // None or Transparent
+                    else if (mode == TransitionOverlayMode.Transparent)
+                    {
+                        // Transparent mode: hide OverlayCanvas graphics (same as None for hub transitions)
+                        g.enabled = false;
+                        g.canvasRenderer.SetAlpha(0f);
+                    }
+                    else // None
                     {
                         g.enabled = false;
                         g.canvasRenderer.SetAlpha(0f);
@@ -895,6 +970,12 @@ namespace NSLTVR
                     _overlayShown = false;
                 }
                 return;
+            }
+            
+            // Refresh texture pointer before showing/updating overlay to prevent color artifacts
+            if (_uiTex != null)
+            {
+                s_uiTexPtr = _uiTex.GetNativeTexturePtr();
             }
             
             bool want = LoadingScreenUp();
@@ -1115,6 +1196,47 @@ namespace NSLTVR
             // (GlobalSeeThroughValue). From the VR viewpoint that showed as a faint ghost through everything, in a
             // different place in each eye. Off for the VR eyes only; the game sets it again every Update.
             if (!Plugin.SeeThroughSilhouette.Value) Shader.SetGlobalFloat("_GlobalSeeThroughValue", 0f);
+            
+            // Cache Antialiasing components and reflection fields once to avoid per-frame overhead
+            if (!_aaComponentsCached && _game3d != null)
+            {
+                _cachedSrcAa = _game3d.GetComponent("Antialiasing");
+                if (_cachedSrcAa != null)
+                {
+                    var srcType = _cachedSrcAa.GetType();
+                    _cachedAaFields = srcType.GetFields(System.Reflection.BindingFlags.Instance |
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                    _cachedEnabledField = srcType.GetField("enabled");
+                    _cachedModeField = srcType.GetField("mode");
+                    
+                    // Cache and initialize left eye component
+                    _cachedEyeAaL = _eyes[0].GetComponent("Antialiasing");
+                    if (_cachedEyeAaL == null)
+                    {
+                        _cachedEyeAaL = _eyes[0].gameObject.AddComponent(srcType);
+                        foreach (var field in _cachedAaFields)
+                        {
+                            try { field.SetValue(_cachedEyeAaL, field.GetValue(_cachedSrcAa)); }
+                            catch { }
+                        }
+                    }
+                    
+                    // Cache and initialize right eye component
+                    _cachedEyeAaR = _eyes[1].GetComponent("Antialiasing");
+                    if (_cachedEyeAaR == null)
+                    {
+                        _cachedEyeAaR = _eyes[1].gameObject.AddComponent(srcType);
+                        foreach (var field in _cachedAaFields)
+                        {
+                            try { field.SetValue(_cachedEyeAaR, field.GetValue(_cachedSrcAa)); }
+                            catch { }
+                        }
+                    }
+                    
+                    _aaComponentsCached = true;
+                }
+            }
+            
             for (int i = 0; i < 2; i++)
             {
                 Camera c = _eyes[i];
@@ -1131,49 +1253,29 @@ namespace NSLTVR
                     c.farClipPlane = _game3d.farClipPlane;
                     c.depthTextureMode = _game3d.depthTextureMode;   // water/shiny shaders read the depth texture
                     
-                    // Sync UnityStandardAssets.ImageEffects.Antialiasing from game camera to eye cameras via reflection
-                    var srcAa = _game3d.GetComponent("Antialiasing");
-                    if (srcAa != null)
+                    // Apply cached Antialiasing settings
+                    if (_cachedSrcAa != null && _aaComponentsCached)
                     {
-                        var eyeAa = c.GetComponent("Antialiasing");
-                        if (eyeAa == null)
+                        Component eyeAa = (i == 0) ? _cachedEyeAaL : _cachedEyeAaR;
+                        if (eyeAa != null)
                         {
-                            eyeAa = c.gameObject.AddComponent(srcAa.GetType());
-                            // Copy all instance field values from source to eye component
-                            var srcType = srcAa.GetType();
-                            var fields = srcType.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-                            foreach (var field in fields)
+                            string aaMode = Plugin.EyeAntiAliasing.Value;
+                            if (string.Equals(aaMode, "Off", StringComparison.OrdinalIgnoreCase))
                             {
-                                try
-                                {
-                                    field.SetValue(eyeAa, field.GetValue(srcAa));
-                                }
-                                catch { }
+                                if (_cachedEnabledField != null) _cachedEnabledField.SetValue(eyeAa, false);
                             }
-                        }
-                        
-                        // Apply EyeAntiAliasing setting
-                        string aaMode = Plugin.EyeAntiAliasing.Value;
-                        if (string.Equals(aaMode, "Off", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var enabledField = eyeAa.GetType().GetField("enabled");
-                            if (enabledField != null) enabledField.SetValue(eyeAa, false);
-                        }
-                        else
-                        {
-                            var enabledField = eyeAa.GetType().GetField("enabled");
-                            if (enabledField != null) enabledField.SetValue(eyeAa, true);
-                            
-                            // Set the mode enum field
-                            var modeField = eyeAa.GetType().GetField("mode");
-                            if (modeField != null)
+                            else
                             {
-                                try
+                                if (_cachedEnabledField != null) _cachedEnabledField.SetValue(eyeAa, true);
+                                if (_cachedModeField != null)
                                 {
-                                    var modeValue = Enum.Parse(modeField.FieldType, aaMode, true);
-                                    modeField.SetValue(eyeAa, modeValue);
+                                    try
+                                    {
+                                        var modeValue = Enum.Parse(_cachedModeField.FieldType, aaMode, true);
+                                        _cachedModeField.SetValue(eyeAa, modeValue);
+                                    }
+                                    catch { }
                                 }
-                                catch { }
                             }
                         }
                     }
@@ -1674,6 +1776,7 @@ namespace NSLTVR
             for (int i = 0; i < 2; i++)
                 if (s_instance._rt[i] != null) { s_instance._rt[i].Release(); s_instance._rt[i] = null; }
             QuitTrace("eye textures released");
+            if (s_instance._alphaOne != null) { UnityEngine.Object.Destroy(s_instance._alphaOne); s_instance._alphaOne = null; }
         }
 
         private void Awake() { s_instance = this; }
@@ -1722,15 +1825,23 @@ namespace NSLTVR
         // Temporarily disable desktop camera rendering while keeping its transform and cullingMask intact for VR cameras
         private void OnPreCull()
         {
-            if (Plugin.DesktopView.Value == DesktopViewMode.Mirror && _game3d != null)
+            // Only suppress desktop 3D rendering when in Mirror mode (not Spectator)
+            // NEVER permanently zero _game3d.cullingMask - VR eye cameras copy it every frame
+            bool shouldBeMirrored = Plugin.DesktopView.Value == DesktopViewMode.Mirror;
+            if (shouldBeMirrored && _game3d != null)
             {
+                // Save current mask before temporary suppression
                 _origCullingMask = _game3d.cullingMask;
+                // Temporarily suppress desktop 3D rendering (will be restored in OnPostRender)
                 _game3d.cullingMask = 0;
+                _desktopMirrored = true;
             }
         }
 
         private void OnPostRender()
         {
+            // Always restore culling mask after VR rendering, regardless of mode
+            // This ensures _game3d.cullingMask is never permanently zeroed
             if (_desktopMirrored && _game3d != null)
             {
                 _game3d.cullingMask = _origCullingMask;

@@ -58,12 +58,13 @@ namespace NSLTVR
         private int _currentWorldScalePresetIndex = 5; // Default to 12x (index 5)
         
         // Camera Mode preset values for interactive selector
+        // Includes YawFollowMode enum values: Snap, Smooth (Fixed removed from menu presets)
         private static readonly YawFollowMode[] cameraModePresets = { YawFollowMode.Snap, YawFollowMode.Smooth };
         private int _currentCameraModePresetIndex = 0; // Default to Snap (index 0)
 
         // Snap Angle preset values for interactive selector
         private static readonly float[] snapAnglePresets = { 5f, 10f, 15f, 20f, 30f, 45f, 60f, 90f };
-        private int _currentSnapAnglePresetIndex = 5; // Default to 45° (index 5)
+        private int _currentSnapAnglePresetIndex = 4; // Default to 30° (index 4) to match Plugin.SnapAngle default
 
         // Desktop View preset values for interactive selector
         private static readonly DesktopViewMode[] desktopViewPresets = { DesktopViewMode.Mirror, DesktopViewMode.Spectator };
@@ -71,10 +72,10 @@ namespace NSLTVR
 
         // Render Scale preset values for interactive selector
         private static readonly float[] renderScalePresets = { 0.6f, 0.8f, 1.0f, 1.2f, 1.4f, 1.5f };
-        private int _currentRenderScalePresetIndex = 1; // Default to 1.0x (index 1)
+        private int _currentRenderScalePresetIndex = 2; // Default to 1.0x (index 2)
 
         // Anti-Aliasing preset values for interactive selector
-        private static readonly string[] antiAliasingPresets = { "Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA", "DLAA" };
+        private static readonly string[] antiAliasingPresets = { "Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA" };
         private int _currentAntiAliasingPresetIndex = 2; // Default to FXAA3Console (index 2)
 
         // Transition Overlay preset values for interactive selector
@@ -107,50 +108,88 @@ namespace NSLTVR
         internal static string _backSfxEvent = null;
         private static MethodInfo _akPostEventMethod = null;
         private static Type _akSoundEngineType = null;
+        private static MethodInfo _akRegisterGameObjMethod = null;
+        private static GameObject _lastRegisteredEmitter = null;
+
+        /// <summary>
+        /// Ensures AkSoundEngine.PostEvent reflection lookup is completed.
+        /// Called once during InjectVRButton() to guarantee first-click sound works immediately.
+        /// </summary>
+        internal static void EnsureAkSoundEngine()
+        {
+            // Always try to cache both methods, even if one is already populated
+            bool needsPostEvent = (_akPostEventMethod == null);
+            bool needsRegisterGameObj = (_akRegisterGameObjMethod == null);
+            
+            if (!needsPostEvent && !needsRegisterGameObj) return;
+
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                _akSoundEngineType = assembly.GetType("AkSoundEngine");
+                if (_akSoundEngineType != null)
+                {
+                    if (needsPostEvent)
+                    {
+                        _akPostEventMethod = _akSoundEngineType.GetMethod("PostEvent", new Type[] { typeof(string), typeof(GameObject) });
+                    }
+                    if (needsRegisterGameObj)
+                    {
+                        _akRegisterGameObjMethod = _akSoundEngineType.GetMethod("RegisterGameObj", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(GameObject) }, null);
+                    }
+                    
+                    if (_akPostEventMethod != null && _akRegisterGameObjMethod != null)
+                    {
+                        Plugin.Log.LogDebug("[NSLTVR] AkSoundEngine methods cached successfully");
+                        return;
+                    }
+                }
+            }
+
+            if (needsPostEvent)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] Could not find AkSoundEngine.PostEvent method");
+            }
+            if (needsRegisterGameObj)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] Could not find AkSoundEngine.RegisterGameObj method");
+            }
+        }
 
         /// <summary>
         /// Plays a Wwise UI sound event using AkSoundEngine.PostEvent.
         /// </summary>
         internal static void PlayUISound(string eventName, GameObject targetObj)
         {
-            if (string.IsNullOrEmpty(eventName)) return;
+            if (string.IsNullOrEmpty(eventName))
+            {
+                Plugin.Log.LogWarning("[NSLTVR] PlayUISound called with null/empty event name");
+                return;
+            }
 
             try
             {
-                // Cache the AkSoundEngine type and PostEvent method on first call
+                // Ensure AkSoundEngine is cached (safe fallback if InjectVRButton wasn't called)
                 if (_akPostEventMethod == null)
                 {
-                    foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-                    {
-                        _akSoundEngineType = assembly.GetType("AkSoundEngine");
-                        if (_akSoundEngineType != null)
-                        {
-                            _akPostEventMethod = _akSoundEngineType.GetMethod("PostEvent", new Type[] { typeof(string), typeof(GameObject) });
-                            if (_akPostEventMethod != null)
-                            {
-                                break;
-                            }
-                        }
-                    }
-
+                    EnsureAkSoundEngine();
                     if (_akPostEventMethod == null)
                     {
-                        Plugin.Log.LogWarning("[NSLTVR] Could not find AkSoundEngine.PostEvent method");
                         return;
                     }
                 }
 
-                // Use targetObj or fallback to active UI GameObject (prefer _vrOptionsButton or pause menu controller)
+                // Use targetObj or fallback to persistent UI GameObject
+                // CRITICAL: Do NOT use freshly cloned VR buttons as emitter - they lack AkGameObj registration on first click
+                // Instead, prioritize the pause menu controller (always registered) or AudioListener/Camera.main
                 GameObject soundTarget = targetObj;
+                
+                // Treat destroyed or inactive _lastRegisteredEmitter as stale
+                bool isStaleEmitter = (_lastRegisteredEmitter == null || !_lastRegisteredEmitter.activeInHierarchy);
+                
                 if (soundTarget == null)
                 {
-                    // Try to use VR Options button as fallback (has registered AkGameObj)
-                    if (_instance != null && _instance._vrOptionsButton != null && _instance._vrOptionsButton.gameObject.activeInHierarchy)
-                    {
-                        soundTarget = _instance._vrOptionsButton.gameObject;
-                    }
-                    // Try pause menu controller as second fallback
-                    else if (_instance != null && _instance._pauseMenuController != null)
+                    // Try pause menu controller first (always has registered AkGameObj)
+                    if (_instance != null && _instance._pauseMenuController != null)
                     {
                         var controllerType = _instance._pauseMenuController.GetType();
                         var gameObjectField = controllerType.GetField("gameObject", BindingFlags.Instance | BindingFlags.Public);
@@ -159,8 +198,8 @@ namespace NSLTVR
                             soundTarget = gameObjectField.GetValue(_instance._pauseMenuController) as GameObject;
                         }
                     }
-                    // Try AudioListener as third fallback (guaranteed to have AkGameObj when paused)
-                    else
+                    // Try AudioListener as second fallback (guaranteed to have AkGameObj when paused)
+                    if (soundTarget == null)
                     {
                         var listenerType = Type.GetType("UnityEngine.AudioListener, UnityEngine.AudioModule");
                         if (listenerType != null)
@@ -183,6 +222,23 @@ namespace NSLTVR
                 {
                     Plugin.Log.LogWarning("[NSLTVR] No target object for sound playback");
                     return;
+                }
+
+                // Register emitter with Wwise if this is a new emitter or if previous emitter is stale
+                if (soundTarget != _lastRegisteredEmitter || isStaleEmitter)
+                {
+                    try
+                    {
+                        if (_akRegisterGameObjMethod != null)
+                        {
+                            _akRegisterGameObjMethod.Invoke(null, new object[] { soundTarget });
+                            _lastRegisteredEmitter = soundTarget;
+                        }
+                    }
+                    catch (Exception regEx)
+                    {
+                        Plugin.Log.LogWarning("[NSLTVR] Failed to register emitter with Wwise: " + regEx.Message);
+                    }
                 }
 
                 _akPostEventMethod.Invoke(null, new object[] { eventName, soundTarget });
@@ -223,6 +279,9 @@ namespace NSLTVR
             _panelOpen = false;
             _vrSubmenuButtons.Clear();
             _originalPauseMenuButtons.Clear();
+
+            // Pre-cache AkSoundEngine.PostEvent so first click in VR Options plays sound immediately
+            EnsureAkSoundEngine();
 
             var controllerType = pauseMenuController.GetType();
 
@@ -647,355 +706,34 @@ namespace NSLTVR
                 if (btn != null) Destroy(btn.gameObject);
             }
 
-            // Create World Scale button by cloning _vrOptionsButton.gameObject
-            UIButton worldScaleBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            worldScaleBtn.name = "VRWorldScaleButton";
-            worldScaleBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents = worldScaleBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers = worldScaleBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn = worldScaleBtn.GetComponent<Button>();
-            if (unityBtn != null)
-            {
-                unityBtn.onClick.RemoveAllListeners();
-                unityBtn.onClick.AddListener(() => CycleWorldScale());
-            }
+            // Create World Scale button using helper method
+            CreateVRSubmenuButton("VRWorldScaleButton", CycleWorldScale, FormatWorldScaleLabel(Plugin.WorldScale.Value),
+                ref _worldScaleButton, ref _worldScaleLabel, listObjects, listVisualRoot.transform);
+            UpdateWorldScaleLabel(); // Call UpdateWorldScaleLabel to ensure proper formatting
 
-            // Update label to show current World Scale value with visual bar
-            FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField != null)
-            {
-                _worldScaleLabel = buttonLabelField.GetValue(worldScaleBtn) as TextMeshPro;
-                if (_worldScaleLabel != null)
-                {
-                    UpdateWorldScaleLabel();
-                    _worldScaleLabel.ForceMeshUpdate();
-                }
-            }
+            // Create Camera Mode button using helper method
+            CreateVRSubmenuButton("VRCameraModeButton", CycleCameraMode, FormatCameraModeLabel(Plugin.YawMode.Value),
+                ref _cameraModeButton, ref _cameraModeLabel, listObjects, listVisualRoot.transform);
 
-            // Add VRButtonLabelKeeper with custom target label for World Scale
-            VRButtonLabelKeeper worldScaleKeeper = worldScaleBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            worldScaleKeeper.TargetLabel = FormatWorldScaleLabel(Plugin.WorldScale.Value);
+            // Create Snap Angle button using helper method
+            CreateVRSubmenuButton("VRSnapAngleButton", CycleSnapAngle, FormatSnapAngleLabel(Plugin.SnapAngle.Value),
+                ref _snapAngleButton, ref _snapAngleLabel, listObjects, listVisualRoot.transform);
 
-            // Insert into UIList
-            listObjects.Add(worldScaleBtn.gameObject);
-            _vrSubmenuButtons.Add(worldScaleBtn);
-            _worldScaleButton = worldScaleBtn;
+            // Create Desktop View button using helper method
+            CreateVRSubmenuButton("VRDesktopViewButton", CycleDesktopView, FormatDesktopViewLabel(Plugin.DesktopView.Value),
+                ref _desktopViewButton, ref _desktopViewLabel, listObjects, listVisualRoot.transform);
 
-            // Create Camera Mode button by cloning _vrOptionsButton.gameObject
-            UIButton cameraModeBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            cameraModeBtn.name = "VRCameraModeButton";
-            cameraModeBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents2 = cameraModeBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents2)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers2 = cameraModeBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers2)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn2 = cameraModeBtn.GetComponent<Button>();
-            if (unityBtn2 != null)
-            {
-                unityBtn2.onClick.RemoveAllListeners();
-                unityBtn2.onClick.AddListener(() => CycleCameraMode());
-            }
+            // Create Render Scale button using helper method
+            CreateVRSubmenuButton("VRRenderScaleButton", CycleRenderScale, FormatRenderScaleLabel(Plugin.EyeResolutionScale.Value),
+                ref _renderScaleButton, ref _renderScaleLabel, listObjects, listVisualRoot.transform);
 
-            // Update label to show current Camera Mode value
-            FieldInfo buttonLabelField2 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField2 != null)
-            {
-                _cameraModeLabel = buttonLabelField2.GetValue(cameraModeBtn) as TextMeshPro;
-                if (_cameraModeLabel != null)
-                {
-                    _cameraModeLabel.text = FormatCameraModeLabel(Plugin.YawMode.Value);
-                    _cameraModeLabel.ForceMeshUpdate();
-                }
-            }
+            // Create Anti-Aliasing button using helper method
+            CreateVRSubmenuButton("VRAntiAliasingButton", CycleAntiAliasing, FormatAntiAliasingLabel(Plugin.EyeAntiAliasing.Value),
+                ref _antiAliasingButton, ref _antiAliasingLabel, listObjects, listVisualRoot.transform);
 
-            // Add VRButtonLabelKeeper with custom target label for Camera Mode
-            VRButtonLabelKeeper cameraModeKeeper = cameraModeBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            cameraModeKeeper.TargetLabel = FormatCameraModeLabel(Plugin.YawMode.Value);
-
-            // Insert into UIList (after World Scale button)
-            listObjects.Add(cameraModeBtn.gameObject);
-            _vrSubmenuButtons.Add(cameraModeBtn);
-            _cameraModeButton = cameraModeBtn;
-
-            // Create Snap Angle button by cloning _vrOptionsButton.gameObject
-            UIButton snapAngleBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            snapAngleBtn.name = "VRSnapAngleButton";
-            snapAngleBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents3 = snapAngleBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents3)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers3 = snapAngleBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers3)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn3 = snapAngleBtn.GetComponent<Button>();
-            if (unityBtn3 != null)
-            {
-                unityBtn3.onClick.RemoveAllListeners();
-                unityBtn3.onClick.AddListener(() => CycleSnapAngle());
-            }
-
-            // Update label to show current Snap Angle value
-            FieldInfo buttonLabelField3 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField3 != null)
-            {
-                _snapAngleLabel = buttonLabelField3.GetValue(snapAngleBtn) as TextMeshPro;
-                if (_snapAngleLabel != null)
-                {
-                    _snapAngleLabel.text = FormatSnapAngleLabel(Plugin.SnapAngle.Value);
-                    _snapAngleLabel.ForceMeshUpdate();
-                }
-            }
-
-            // Add VRButtonLabelKeeper with custom target label for Snap Angle
-            VRButtonLabelKeeper snapAngleKeeper = snapAngleBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            snapAngleKeeper.TargetLabel = FormatSnapAngleLabel(Plugin.SnapAngle.Value);
-
-            // Insert into UIList (after Camera Mode button)
-            listObjects.Add(snapAngleBtn.gameObject);
-            _vrSubmenuButtons.Add(snapAngleBtn);
-            _snapAngleButton = snapAngleBtn;
-
-            // Create Desktop View button by cloning _vrOptionsButton.gameObject
-            UIButton desktopViewBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            desktopViewBtn.name = "VRDesktopViewButton";
-            desktopViewBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents4 = desktopViewBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents4)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers4 = desktopViewBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers4)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn4 = desktopViewBtn.GetComponent<Button>();
-            if (unityBtn4 != null)
-            {
-                unityBtn4.onClick.RemoveAllListeners();
-                unityBtn4.onClick.AddListener(() => CycleDesktopView());
-            }
-
-            // Update label to show current Desktop View value
-            FieldInfo buttonLabelField4 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField4 != null)
-            {
-                _desktopViewLabel = buttonLabelField4.GetValue(desktopViewBtn) as TextMeshPro;
-                if (_desktopViewLabel != null)
-                {
-                    _desktopViewLabel.text = FormatDesktopViewLabel(Plugin.DesktopView.Value);
-                    _desktopViewLabel.ForceMeshUpdate();
-                }
-            }
-
-            // Add VRButtonLabelKeeper with custom target label for Desktop View
-            VRButtonLabelKeeper desktopViewKeeper = desktopViewBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            desktopViewKeeper.TargetLabel = FormatDesktopViewLabel(Plugin.DesktopView.Value);
-
-            // Insert into UIList (after Snap Angle button)
-            listObjects.Add(desktopViewBtn.gameObject);
-            _vrSubmenuButtons.Add(desktopViewBtn);
-            _desktopViewButton = desktopViewBtn;
-
-            // Create Render Scale button by cloning _vrOptionsButton.gameObject
-            UIButton renderScaleBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            renderScaleBtn.name = "VRRenderScaleButton";
-            renderScaleBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents5 = renderScaleBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents5)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers5 = renderScaleBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers5)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn5 = renderScaleBtn.GetComponent<Button>();
-            if (unityBtn5 != null)
-            {
-                unityBtn5.onClick.RemoveAllListeners();
-                unityBtn5.onClick.AddListener(() => CycleRenderScale());
-            }
-
-            // Update label to show current Render Scale value
-            FieldInfo buttonLabelField5 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField5 != null)
-            {
-                _renderScaleLabel = buttonLabelField5.GetValue(renderScaleBtn) as TextMeshPro;
-                if (_renderScaleLabel != null)
-                {
-                    _renderScaleLabel.text = FormatRenderScaleLabel(Plugin.EyeResolutionScale.Value);
-                    _renderScaleLabel.ForceMeshUpdate();
-                }
-            }
-
-            // Add VRButtonLabelKeeper with custom target label for Render Scale
-            VRButtonLabelKeeper renderScaleKeeper = renderScaleBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            renderScaleKeeper.TargetLabel = FormatRenderScaleLabel(Plugin.EyeResolutionScale.Value);
-
-            // Insert into UIList (after Desktop View button)
-            listObjects.Add(renderScaleBtn.gameObject);
-            _vrSubmenuButtons.Add(renderScaleBtn);
-            _renderScaleButton = renderScaleBtn;
-
-            // Create Anti-Aliasing button by cloning _vrOptionsButton.gameObject
-            UIButton antiAliasingBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            antiAliasingBtn.name = "VRAntiAliasingButton";
-            antiAliasingBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents7 = antiAliasingBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents7)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers7 = antiAliasingBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers7)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn7 = antiAliasingBtn.GetComponent<Button>();
-            if (unityBtn7 != null)
-            {
-                unityBtn7.onClick.RemoveAllListeners();
-                unityBtn7.onClick.AddListener(() => CycleAntiAliasing());
-            }
-
-            // Update label to show current Anti-Aliasing value
-            FieldInfo buttonLabelField7 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField7 != null)
-            {
-                _antiAliasingLabel = buttonLabelField7.GetValue(antiAliasingBtn) as TextMeshPro;
-                if (_antiAliasingLabel != null)
-                {
-                    _antiAliasingLabel.text = FormatAntiAliasingLabel(Plugin.EyeAntiAliasing.Value);
-                    _antiAliasingLabel.ForceMeshUpdate();
-                }
-            }
-
-            // Add VRButtonLabelKeeper with custom target label for Anti-Aliasing
-            VRButtonLabelKeeper antiAliasingKeeper = antiAliasingBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            antiAliasingKeeper.TargetLabel = FormatAntiAliasingLabel(Plugin.EyeAntiAliasing.Value);
-
-            // Insert into UIList
-            listObjects.Add(antiAliasingBtn.gameObject);
-            _vrSubmenuButtons.Add(antiAliasingBtn);
-            _antiAliasingButton = antiAliasingBtn;
-
-            // Create Transition Overlay button by cloning _vrOptionsButton.gameObject
-            UIButton transitionOverlayBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
-            transitionOverlayBtn.name = "VRTransitionOverlayButton";
-            transitionOverlayBtn.gameObject.SetActive(true);
-            
-            // Clear I2.Loc components and onClick listeners
-            var allComponents8 = transitionOverlayBtn.GetComponentsInChildren<Component>(true);
-            foreach (var comp in allComponents8)
-            {
-                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                {
-                    Destroy(comp);
-                }
-            }
-            
-            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
-            var labelKeepers8 = transitionOverlayBtn.GetComponents<VRButtonLabelKeeper>();
-            foreach (var keeper in labelKeepers8)
-            {
-                Destroy(keeper);
-            }
-            
-            Button unityBtn8 = transitionOverlayBtn.GetComponent<Button>();
-            if (unityBtn8 != null)
-            {
-                unityBtn8.onClick.RemoveAllListeners();
-                unityBtn8.onClick.AddListener(() => CycleTransitionOverlay());
-            }
-
-            // Update label to show current Transition Overlay value
-            FieldInfo buttonLabelField8 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField8 != null)
-            {
-                _transitionOverlayLabel = buttonLabelField8.GetValue(transitionOverlayBtn) as TextMeshPro;
-                if (_transitionOverlayLabel != null)
-                {
-                    _transitionOverlayLabel.text = FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value);
-                    _transitionOverlayLabel.ForceMeshUpdate();
-                }
-            }
-
-            // Add VRButtonLabelKeeper with custom target label for Transition Overlay
-            VRButtonLabelKeeper transitionOverlayKeeper = transitionOverlayBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
-            transitionOverlayKeeper.TargetLabel = FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value);
-
-            // Insert into UIList (after Anti-Aliasing button)
-            listObjects.Add(transitionOverlayBtn.gameObject);
-            _vrSubmenuButtons.Add(transitionOverlayBtn);
-            _transitionOverlayButton = transitionOverlayBtn;
+            // Create Transition Overlay button using helper method
+            CreateVRSubmenuButton("VRTransitionOverlayButton", CycleTransitionOverlay, FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value),
+                ref _transitionOverlayButton, ref _transitionOverlayLabel, listObjects, listVisualRoot.transform);
 
             // Call DoLayout() to reposition all buttons
             MethodInfo doLayoutMethod = typeof(UIList).GetMethod("DoLayout", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
@@ -1150,6 +888,75 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Helper method to create a VR sub-menu button by cloning the VR Options button template.
+        /// This deduplicates the common button creation pattern used for all 7 VR settings buttons.
+        /// </summary>
+        /// <param name="buttonName">The name to assign to the cloned button GameObject</param>
+        /// <param name="onClickAction">The action to invoke when the button is clicked</param>
+        /// <param name="labelText">The initial label text to display on the button</param>
+        /// <param name="buttonFieldRef">Reference to the UIButton field to store the created button</param>
+        /// <param name="labelFieldRef">Reference to the TextMeshPro field to store the button's label</param>
+        /// <param name="listObjects">The UIList.ListObjects collection to add the button to</param>
+        /// <param name="listVisualRoot">The parent transform for the cloned button</param>
+        /// <returns>The created UIButton instance</returns>
+        private UIButton CreateVRSubmenuButton(string buttonName, Action onClickAction, string labelText,
+            ref UIButton buttonFieldRef, ref TextMeshPro labelFieldRef, List<GameObject> listObjects, Transform listVisualRoot)
+        {
+            // Clone the VR Options button as template
+            UIButton btn = Instantiate(_vrOptionsButton, listVisualRoot);
+            btn.name = buttonName;
+            btn.gameObject.SetActive(true);
+            
+            // Clear I2.Loc components to prevent localization overrides
+            var allComponents = btn.GetComponentsInChildren<Component>(true);
+            foreach (var comp in allComponents)
+            {
+                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
+                {
+                    Destroy(comp);
+                }
+            }
+            
+            // Remove existing VRButtonLabelKeeper components to prevent label overwriting
+            var labelKeepers = btn.GetComponents<VRButtonLabelKeeper>();
+            foreach (var keeper in labelKeepers)
+            {
+                Destroy(keeper);
+            }
+            
+            // Set up onClick listener
+            Button unityBtn = btn.GetComponent<Button>();
+            if (unityBtn != null)
+            {
+                unityBtn.onClick.RemoveAllListeners();
+                unityBtn.onClick.AddListener(() => onClickAction());
+            }
+
+            // Update label using reflection
+            FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (buttonLabelField != null)
+            {
+                labelFieldRef = buttonLabelField.GetValue(btn) as TextMeshPro;
+                if (labelFieldRef != null)
+                {
+                    labelFieldRef.text = labelText;
+                    labelFieldRef.ForceMeshUpdate();
+                }
+            }
+
+            // Add VRButtonLabelKeeper with custom target label
+            VRButtonLabelKeeper newKeeper = btn.gameObject.AddComponent<VRButtonLabelKeeper>();
+            newKeeper.TargetLabel = labelText;
+
+            // Insert into UIList and track the button
+            listObjects.Add(btn.gameObject);
+            _vrSubmenuButtons.Add(btn);
+            buttonFieldRef = btn;
+
+            return btn;
+        }
+
+        /// <summary>
         /// Closes the VR Options sub-menu and restores original pause menu buttons.
         /// </summary>
         internal void CloseVRPanel()
@@ -1247,15 +1054,29 @@ namespace NSLTVR
                                 doLayoutMethod.Invoke(uiList, null);
                             }
 
-                            // CRITICAL FIX: Reset UIList selection index to VR Options button (index 2) and highlight it.
-                            // Use the exact UIList methods confirmed in the log: SelectionIndex, SetSelection, RefreshHighlight.
+                            // CRITICAL FIX: Reset UIList selection index to VR Options button and highlight it.
+                            // Find the actual index of _vrOptionsButton in the restored list to handle shifted indices.
                             try
                             {
-                                PropertyInfo selectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                                if (selectionIndexProp != null && selectionIndexProp.CanWrite)
+                                int vrOptionsIndex = -1;
+                                if (_vrOptionsButton != null)
                                 {
-                                    selectionIndexProp.SetValue(uiList, 2, null);
+                                    List<GameObject> restoredList = uiList.ListObjects;
+                                    for (int i = 0; i < restoredList.Count; i++)
+                                    {
+                                        if (restoredList[i] == _vrOptionsButton.gameObject)
+                                        {
+                                            vrOptionsIndex = i;
+                                            break;
+                                        }
+                                    }
                                 }
+                                
+                                // Fallback to index 2 if not found (original position)
+                                if (vrOptionsIndex < 0) vrOptionsIndex = 2;
+
+                                // Use shared helper for consistent field/property access
+                                SetUIListSelectionIndexShared(uiList, vrOptionsIndex);
 
                                 MethodInfo setSelectionMethod = typeof(UIList).GetMethod("SetSelection", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
                                 if (setSelectionMethod != null)
@@ -1263,7 +1084,7 @@ namespace NSLTVR
                                     ParameterInfo[] sp = setSelectionMethod.GetParameters();
                                     if (sp.Length == 1 && sp[0].ParameterType == typeof(int))
                                     {
-                                        setSelectionMethod.Invoke(uiList, new object[] { 2 });
+                                        setSelectionMethod.Invoke(uiList, new object[] { vrOptionsIndex });
                                     }
                                 }
 
@@ -1362,7 +1183,7 @@ namespace NSLTVR
         /// <summary>
         /// Cycles the World Scale value forward through presets and updates the label.
         /// </summary>
-        private void CycleWorldScale()
+        internal void CycleWorldScale()
         {
             // Find current preset index or default to nearest
             float current = Plugin.WorldScale.Value;
@@ -1793,80 +1614,6 @@ namespace NSLTVR
         }
 
         /// <summary>
-        /// Increases the World Scale value through presets and updates the label.
-        /// </summary>
-        internal void IncrementWorldScale()
-        {
-            // Find current preset index or default to nearest
-            float current = Plugin.WorldScale.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < worldScalePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(worldScalePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentWorldScalePresetIndex = (closestIndex + 1) % worldScalePresets.Length;
-            float newValue = worldScalePresets[_currentWorldScalePresetIndex];
-            
-            Plugin.WorldScale.Value = newValue;
-            
-            // CRITICAL: Update VRButtonLabelKeeper's TargetLabel immediately so LateUpdate() doesn't overwrite it
-            string newLabel = FormatWorldScaleLabel(newValue);
-            if (_vrSubmenuButtons != null && _vrSubmenuButtons.Count > 0)
-            {
-                UIButton worldScaleBtn = _vrSubmenuButtons[0];
-                if (worldScaleBtn != null)
-                {
-                    var keeper = worldScaleBtn.GetComponent<VRButtonLabelKeeper>();
-                    if (keeper != null)
-                    {
-                        keeper.TargetLabel = newLabel;
-                    }
-                    
-                    // Also directly update all Text/TMP_Text components in the button hierarchy
-                    Component[] allComponents = worldScaleBtn.GetComponentsInChildren<Component>(true);
-                    foreach (Component comp in allComponents)
-                    {
-                        if (comp == null) continue;
-                        
-                        // Try UnityEngine.UI.Text
-                        Text textComp = comp as Text;
-                        if (textComp != null)
-                        {
-                            textComp.text = newLabel;
-                        }
-                        
-                        // Try TMPro.TextMeshProUGUI
-                        TMPro.TextMeshProUGUI tmpComp = comp as TMPro.TextMeshProUGUI;
-                        if (tmpComp != null)
-                        {
-                            tmpComp.text = newLabel;
-                            tmpComp.ForceMeshUpdate();
-                        }
-                        
-                        // Try TMPro.TextMeshPro (legacy)
-                        TMPro.TextMeshPro tmpLegacy = comp as TMPro.TextMeshPro;
-                        if (tmpLegacy != null)
-                        {
-                            tmpLegacy.text = newLabel;
-                            tmpLegacy.ForceMeshUpdate();
-                        }
-                    }
-                }
-            }
-            
-            UpdateWorldScaleLabel();
-            OnVRSettingChanged("World Scale", newValue);
-        }
-
-        /// <summary>
         /// Formats the World Scale value.
         /// Example: "World Scale: 1", "World Scale: 1/3", "World Scale: 1/12"
         /// </summary>
@@ -2001,20 +1748,65 @@ namespace NSLTVR
             }
             _lastBPressed = bPressed;
 
-            // Check for A button press - cycle World Scale or activate Back button
+            // Check for A button press - cycle the selected VR sub-menu button
             bool aPressed = VRControllers.Right.A;
             if (aPressed && !_lastAPressed)
             {
                 // Determine which button is currently selected in UIList
                 int selectedIndex = GetUIListSelectedIndex();
                 
-                if (selectedIndex == 0 && _worldScaleButton != null)
+                // Handle A-button activation for each VR sub-menu button
+                switch (selectedIndex)
                 {
-                    // World Scale button selected - cycle forward through presets
-                    CycleWorldScale();
-                    
-                    // Play native click sound if available
-                    PlayButtonClickSound(_worldScaleButton);
+                    case 0: // World Scale
+                        if (_worldScaleButton != null)
+                        {
+                            CycleWorldScale();
+                            PlayButtonClickSound(_worldScaleButton);
+                        }
+                        break;
+                    case 1: // Camera Mode
+                        if (_cameraModeButton != null)
+                        {
+                            CycleCameraMode();
+                            PlayButtonClickSound(_cameraModeButton);
+                        }
+                        break;
+                    case 2: // Snap Angle
+                        if (_snapAngleButton != null)
+                        {
+                            CycleSnapAngle();
+                            PlayButtonClickSound(_snapAngleButton);
+                        }
+                        break;
+                    case 3: // Desktop View
+                        if (_desktopViewButton != null)
+                        {
+                            CycleDesktopView();
+                            PlayButtonClickSound(_desktopViewButton);
+                        }
+                        break;
+                    case 4: // Render Scale
+                        if (_renderScaleButton != null)
+                        {
+                            CycleRenderScale();
+                            PlayButtonClickSound(_renderScaleButton);
+                        }
+                        break;
+                    case 5: // Anti-Aliasing
+                        if (_antiAliasingButton != null)
+                        {
+                            CycleAntiAliasing();
+                            PlayButtonClickSound(_antiAliasingButton);
+                        }
+                        break;
+                    case 6: // Transition Overlay
+                        if (_transitionOverlayButton != null)
+                        {
+                            CycleTransitionOverlay();
+                            PlayButtonClickSound(_transitionOverlayButton);
+                        }
+                        break;
                 }
             }
             _lastAPressed = aPressed;
@@ -2037,7 +1829,50 @@ namespace NSLTVR
             UIList uiList = uiListField.GetValue(pauseMenuController) as UIList;
             if (uiList == null) return -1;
 
-            // Try to get SelectedIndex or CurrentIndex
+            // Use shared helper for consistent field/property access
+            return GetUIListSelectionIndexShared(uiList);
+        }
+
+        /// <summary>
+        /// Shared helper to set UIList selection index, trying both field and property access for compatibility.
+        /// </summary>
+        private void SetUIListSelectionIndexShared(UIList uiList, int index)
+        {
+            if (uiList == null) return;
+
+            // Try SelectedIndex field first
+            FieldInfo selectedIndexField = typeof(UIList).GetField("SelectedIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (selectedIndexField != null && selectedIndexField.FieldType == typeof(int))
+            {
+                selectedIndexField.SetValue(uiList, index);
+                return;
+            }
+
+            // Try CurrentIndex field
+            FieldInfo currentIndexField = typeof(UIList).GetField("CurrentIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (currentIndexField != null && currentIndexField.FieldType == typeof(int))
+            {
+                currentIndexField.SetValue(uiList, index);
+                return;
+            }
+
+            // Try SelectionIndex property
+            PropertyInfo selectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (selectionIndexProp != null && selectionIndexProp.CanWrite)
+            {
+                selectionIndexProp.SetValue(uiList, index, null);
+                return;
+            }
+        }
+
+        /// <summary>
+        /// Shared helper to get UIList selection index, trying both field and property access for compatibility.
+        /// </summary>
+        private int GetUIListSelectionIndexShared(UIList uiList)
+        {
+            if (uiList == null) return -1;
+
+            // Try SelectedIndex field first
             FieldInfo selectedIndexField = typeof(UIList).GetField("SelectedIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
             if (selectedIndexField != null)
             {
@@ -2045,10 +1880,19 @@ namespace NSLTVR
                 if (value is int) return (int)value;
             }
 
+            // Try CurrentIndex field
             FieldInfo currentIndexField = typeof(UIList).GetField("CurrentIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
             if (currentIndexField != null)
             {
                 object value = currentIndexField.GetValue(uiList);
+                if (value is int) return (int)value;
+            }
+
+            // Try SelectionIndex property
+            PropertyInfo selectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (selectionIndexProp != null && selectionIndexProp.CanRead)
+            {
+                object value = selectionIndexProp.GetValue(uiList, null);
                 if (value is int) return (int)value;
             }
 
@@ -2066,23 +1910,6 @@ namespace NSLTVR
             if (playSoundMethod != null)
             {
                 playSoundMethod.Invoke(button, null);
-            }
-        }
-
-        /// <summary>
-        /// Recenter the VR view.
-        /// </summary>
-        private void RecenterVR()
-        {
-            OwnVR ownVR = FindObjectOfType<OwnVR>();
-            if (ownVR != null)
-            {
-                // Call the Recenter method via reflection since it's private
-                MethodInfo recenterMethod = typeof(OwnVR).GetMethod("Recenter", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (recenterMethod != null)
-                {
-                    recenterMethod.Invoke(ownVR, null);
-                }
             }
         }
 
@@ -2276,7 +2103,7 @@ namespace NSLTVR
             {
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
                 
-                // Block OnRootMenuButtonSelected during VR sub-menu / suppress frames unless Right.StickClick is pressed
+                // Block OnRootMenuButtonSelected during VR sub-menu / suppress frames (but allow R3 to exit)
                 if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
                 {
                     return false;
@@ -2356,56 +2183,66 @@ namespace NSLTVR
             {
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
                 
+                // Guard against null manager before calling Cycle*() methods
+                if (manager == null) return true;
+                
                 // Check if this is the World Scale button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRWorldScaleButton")
                 {
-                    manager.IncrementWorldScale();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    manager.CycleWorldScale();
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
                 // Check if this is the Camera Mode button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRCameraModeButton")
                 {
                     manager.CycleCameraMode();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
                 // Check if this is the Snap Angle button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRSnapAngleButton")
                 {
                     manager.CycleSnapAngle();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
                 // Check if this is the Desktop View button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRDesktopViewButton")
                 {
                     manager.CycleDesktopView();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
                 // Check if this is the Render Scale button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRRenderScaleButton")
                 {
                     manager.CycleRenderScale();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
                 // Check if this is the Anti-Aliasing button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRAntiAliasingButton")
                 {
                     manager.CycleAntiAliasing();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
                 // Check if this is the Transition Overlay button - handle it specially before generic blocking
                 if (__instance.gameObject.name == "VRTransitionOverlayButton")
                 {
                     manager.CycleTransitionOverlay();
-                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
                 
-                // Block all button clicks when panel is open or during suppress frames, unless Right.StickClick is pressed
+                // Block all button clicks when panel is open or during suppress frames (but allow R3 to exit)
                 if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
                 {
                     return false;
@@ -2429,18 +2266,23 @@ namespace NSLTVR
 
                 if (isVRButton)
                 {
-                    // CRITICAL FIX: If panel is open and this is a sub-menu button (World Scale), cycle the world scale
-                    if (manager._panelOpen && manager._vrSubmenuButtons.Contains(__instance))
-                    {
-                        manager.IncrementWorldScale();
-                    }
                     // Only toggle panel if this is the main VR Options button AND panel is closed
-                    else if (__instance == manager._vrOptionsButton && !manager._panelOpen)
+                    if (__instance == manager._vrOptionsButton && !manager._panelOpen)
                     {
+                        // CRITICAL: Play click sound BEFORE OpenVRPanel() because it calls SetActive(false) on _vrOptionsButton
+                        // which prevents native UIButton.OnClick() from playing SFX
+                        VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
                         manager.OpenVRPanel();
+                        return false; // Block native UIButton.OnClick() to prevent double-firing
                     }
                     
-                    return true; // Allow original UIButton.OnClick() to run and play SFXOnClick natively
+                    // Any sub-menu button that wasn't already handled above returns false
+                    if (manager._vrSubmenuButtons.Contains(__instance))
+                    {
+                        return false;
+                    }
+                    
+                    return true; // Allow original UIButton.OnClick() to run for other VR buttons
                 }
             }
             catch (Exception ex)
@@ -2497,6 +2339,18 @@ namespace NSLTVR
         internal VRPauseMenuManager Manager;
         private Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController _pauseMenuController;
 
+        // Cached reflection members for InControl input
+        private object _cachedActiveDevice;
+        private Type _cachedActiveDeviceType;
+        private PropertyInfo _cachedActionsProp;
+        private object _cachedActions;
+        private PropertyInfo _cachedBProp;
+        private PropertyInfo _cachedCancelProp;
+        private PropertyInfo _cachedWasPressedProp;
+        private MethodInfo _cachedWasPressedMethod;
+        private PropertyInfo _cachedCancelWasPressedProp;
+        private MethodInfo _cachedCancelWasPressedMethod;
+
         private void Awake()
         {
             // Cache reference to UIPauseMenuController for auto-close check
@@ -2518,6 +2372,106 @@ namespace NSLTVR
             }
         }
 
+        private void InvalidateCache()
+        {
+            _cachedActiveDevice = null;
+            _cachedActiveDeviceType = null;
+            _cachedActionsProp = null;
+            _cachedActions = null;
+            _cachedBProp = null;
+            _cachedCancelProp = null;
+            _cachedWasPressedProp = null;
+            _cachedWasPressedMethod = null;
+            _cachedCancelWasPressedProp = null;
+            _cachedCancelWasPressedMethod = null;
+        }
+
+        private bool EnsureCacheValid()
+        {
+            try
+            {
+                var activeDevice = InControl.InputManager.ActiveDevice;
+                
+                // Check if device changed
+                Type currentDeviceType = (activeDevice != null) ? activeDevice.GetType() : null;
+                if (_cachedActiveDevice != activeDevice || _cachedActiveDeviceType != currentDeviceType)
+                {
+                    InvalidateCache();
+                    _cachedActiveDevice = activeDevice;
+                    _cachedActiveDeviceType = currentDeviceType;
+                }
+
+                if (activeDevice == null)
+                {
+                    return false;
+                }
+
+                // Cache Actions property if not already cached
+                if (_cachedActionsProp == null)
+                {
+                    _cachedActionsProp = activeDevice.GetType().GetProperty("Actions", BindingFlags.Instance | BindingFlags.Public);
+                    if (_cachedActionsProp == null)
+                    {
+                        return false;
+                    }
+                }
+
+                // Cache Actions instance if not already cached
+                if (_cachedActions == null)
+                {
+                    _cachedActions = _cachedActionsProp.GetValue(activeDevice, null);
+                    if (_cachedActions == null)
+                    {
+                        return false;
+                    }
+                }
+
+                Type actionsType = _cachedActions.GetType();
+
+                // Cache B property if not already cached
+                if (_cachedBProp == null)
+                {
+                    _cachedBProp = actionsType.GetProperty("B", BindingFlags.Instance | BindingFlags.Public);
+                }
+
+                // Cache Cancel property if not already cached
+                if (_cachedCancelProp == null)
+                {
+                    _cachedCancelProp = actionsType.GetProperty("Cancel", BindingFlags.Instance | BindingFlags.Public);
+                }
+
+                // Cache WasPressed property and method for B action if not already cached
+                if (_cachedWasPressedProp == null && _cachedBProp != null)
+                {
+                    object bAction = _cachedBProp.GetValue(_cachedActions, null);
+                    if (bAction != null)
+                    {
+                        _cachedWasPressedProp = bAction.GetType().GetProperty("WasPressed");
+                        _cachedWasPressedMethod = (_cachedWasPressedProp != null) ? _cachedWasPressedProp.GetGetMethod() : null;
+                    }
+                }
+
+                // Cache WasPressed property and method for Cancel action if not already cached
+                if (_cachedCancelWasPressedProp == null && _cachedCancelProp != null)
+                {
+                    object cancelAction = _cachedCancelProp.GetValue(_cachedActions, null);
+                    if (cancelAction != null)
+                    {
+                        _cachedCancelWasPressedProp = cancelAction.GetType().GetProperty("WasPressed");
+                        _cachedCancelWasPressedMethod = (_cachedCancelWasPressedProp != null) ? _cachedCancelWasPressedProp.GetGetMethod() : null;
+                    }
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] VRPanelInputHandler: Error initializing cache: " + ex.Message);
+                InvalidateCache();
+                return false;
+            }
+        }
+
         private void Update()
         {
             // Check for Escape key (keyboard fallback)
@@ -2530,68 +2484,46 @@ namespace NSLTVR
                 return;
             }
 
-            // Check for controller B button / Cancel via InControl using reflection (same approach as CheckBackButton)
+            // Check for controller B button / Cancel via InControl using cached reflection
             try
             {
-                var activeDevice = InControl.InputManager.ActiveDevice;
-                if (activeDevice != null)
+                if (!EnsureCacheValid())
                 {
-                    // Get the Actions property from the device
-                    PropertyInfo actionsProp = activeDevice.GetType().GetProperty("Actions", BindingFlags.Instance | BindingFlags.Public);
-                    if (actionsProp != null)
+                    return;
+                }
+
+                // Check B button action using cached members
+                if (_cachedBProp != null && _cachedActions != null)
+                {
+                    object bAction = _cachedBProp.GetValue(_cachedActions, null);
+                    if (bAction != null && _cachedWasPressedMethod != null)
                     {
-                        object actions = actionsProp.GetValue(activeDevice, null);
-                        if (actions != null)
+                        bool wasPressed = (bool)_cachedWasPressedMethod.Invoke(bAction, null);
+                        if (wasPressed)
                         {
-                            Type actionsType = actions.GetType();
-
-                            // Check B button action
-                            PropertyInfo bProp = actionsType.GetProperty("B", BindingFlags.Instance | BindingFlags.Public);
-                            if (bProp != null)
+                            if (Manager != null)
                             {
-                                object bAction = bProp.GetValue(actions, null);
-                                if (bAction != null)
-                                {
-                                    PropertyInfo wasPressedProp = bAction.GetType().GetProperty("WasPressed");
-                                    MethodInfo wasPressedMethod = (wasPressedProp != null) ? wasPressedProp.GetGetMethod() : null;
-                                    if (wasPressedMethod != null)
-                                    {
-                                        bool wasPressed = (bool)wasPressedMethod.Invoke(bAction, null);
-                                        if (wasPressed)
-                                        {
-                                            if (Manager != null)
-                                            {
-                                                Manager.CloseVRPanel();
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
+                                Manager.CloseVRPanel();
                             }
+                            return;
+                        }
+                    }
+                }
 
-                            // Check Cancel action as fallback
-                            PropertyInfo cancelProp = actionsType.GetProperty("Cancel", BindingFlags.Instance | BindingFlags.Public);
-                            if (cancelProp != null)
+                // Check Cancel action as fallback using cached members
+                if (_cachedCancelProp != null && _cachedActions != null)
+                {
+                    object cancelAction = _cachedCancelProp.GetValue(_cachedActions, null);
+                    if (cancelAction != null && _cachedCancelWasPressedMethod != null)
+                    {
+                        bool wasPressed = (bool)_cachedCancelWasPressedMethod.Invoke(cancelAction, null);
+                        if (wasPressed)
+                        {
+                            if (Manager != null)
                             {
-                                object cancelAction = cancelProp.GetValue(actions, null);
-                                if (cancelAction != null)
-                                {
-                                    PropertyInfo wasPressedProp2 = cancelAction.GetType().GetProperty("WasPressed");
-                                    MethodInfo wasPressedMethod2 = (wasPressedProp2 != null) ? wasPressedProp2.GetGetMethod() : null;
-                                    if (wasPressedMethod2 != null)
-                                    {
-                                        bool wasPressed = (bool)wasPressedMethod2.Invoke(cancelAction, null);
-                                        if (wasPressed)
-                                        {
-                                            if (Manager != null)
-                                            {
-                                                Manager.CloseVRPanel();
-                                            }
-                                            return;
-                                        }
-                                    }
-                                }
+                                Manager.CloseVRPanel();
                             }
+                            return;
                         }
                     }
                 }
@@ -2599,6 +2531,7 @@ namespace NSLTVR
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning("[NSLTVR] VRPanelInputHandler: Error checking controller input: " + ex.Message);
+                InvalidateCache();
             }
 
             // CRITICAL FIX: Auto-close only if UIPauseMenuController is destroyed (null), NOT when disabled

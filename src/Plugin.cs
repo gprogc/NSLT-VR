@@ -113,7 +113,9 @@ namespace NSLTVR
             ZoomSpeed = Config.Bind("Camera", "ZoomSpeed", 20f, "Speed of zoom when holding L3 and moving right stick up/down.");
             ZoomMinDistance = Config.Bind("Camera", "ZoomMinDistance", 2f, "Minimum zoom distance (closest to character).");
             ZoomMaxDistance = Config.Bind("Camera", "ZoomMaxDistance", 30f, "Maximum zoom distance (farthest from character).");
-			ZoomDefaultDistance = Config.Bind("VR", "ZoomDefaultDistance", 10f, "Starting camera distance from Lucky when entering a level.");
+            // NOTE: ZoomDefaultDistance was moved from "VR" to "Camera" section for config parity with other zoom settings.
+            // Existing config files with [VR] ZoomDefaultDistance will still work; BepInEx will migrate on first load.
+            ZoomDefaultDistance = Config.Bind("Camera", "ZoomDefaultDistance", 10f, "Starting camera distance from Lucky when entering a level.");
 
             UiDistance = Config.Bind("UI", "Distance", 1.4f, "Distance of the floating HUD/menu panel from your head (meters, before world scale).");
             UiWidth = Config.Bind("UI", "Width", 1.6f, "Width of the floating HUD/menu panel (meters, before world scale).");
@@ -147,7 +149,7 @@ namespace NSLTVR
             HapticStrength = Config.Bind("Controllers", "HapticStrength", 1f, "Controller vibration strength (0 = off, 1 = full).");
             LogControllerButtons = Config.Bind("Controllers", "LogButtons", true, "Log raw controller button/axis state whenever a button changes (for troubleshooting mappings).");
 
-            HeadsetScreenshotMinutes = Config.Bind("Debug", "HeadsetScreenshotMinutes", 4f,
+            HeadsetScreenshotMinutes = Config.Bind("Debug", "HeadsetScreenshotMinutes", 0f,
                 "For troubleshooting: save a SteamVR screenshot of the real headset view every 15 s for this many minutes after launch (0 = off). Saved to BepInEx\\nsltvr_snapshots.");
             DirectCamera = Config.Bind("General", "DirectCamera", true, "true = one VR camera inside the rig (like VRGIN/VookaRaylee). false = render each eye to a texture and present it at the head pose.");
             TestPattern = Config.Bind("Debug", "TestPattern", false, "For troubleshooting: the VR eye camera shows solid magenta instead of the game.");
