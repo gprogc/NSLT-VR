@@ -44,19 +44,21 @@ namespace NSLTVR
         private UIButton _desktopViewButton;
         private UIButton _renderScaleButton;
         private UIButton _antiAliasingButton;
+        private UIButton _transitionOverlayButton;
         private TextMeshPro _worldScaleLabel;
         private TextMeshPro _cameraModeLabel;
         private TextMeshPro _snapAngleLabel;
         private TextMeshPro _desktopViewLabel;
         private TextMeshPro _renderScaleLabel;
         private TextMeshPro _antiAliasingLabel;
+        private TextMeshPro _transitionOverlayLabel;
         
         // World Scale preset values for interactive selector
         private static readonly float[] worldScalePresets = { 1f, 3f, 5f, 8f, 10f, 12f, 15f, 20f, 25f };
         private int _currentWorldScalePresetIndex = 5; // Default to 12x (index 5)
         
         // Camera Mode preset values for interactive selector
-        private static readonly YawFollowMode[] cameraModePresets = { YawFollowMode.Snap, YawFollowMode.Smooth, YawFollowMode.Fixed };
+        private static readonly YawFollowMode[] cameraModePresets = { YawFollowMode.Snap, YawFollowMode.Smooth };
         private int _currentCameraModePresetIndex = 0; // Default to Snap (index 0)
 
         // Snap Angle preset values for interactive selector
@@ -74,6 +76,10 @@ namespace NSLTVR
         // Anti-Aliasing preset values for interactive selector
         private static readonly string[] antiAliasingPresets = { "Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA", "DLAA" };
         private int _currentAntiAliasingPresetIndex = 2; // Default to FXAA3Console (index 2)
+
+        // Transition Overlay preset values for interactive selector
+        private static readonly TransitionOverlayMode[] transitionOverlayPresets = { TransitionOverlayMode.None, TransitionOverlayMode.Transparent, TransitionOverlayMode.Opaque };
+        private int _currentTransitionOverlayPresetIndex = 0; // Default to None (index 0)
         
         // Original pause menu buttons to restore when closing sub-menu
         internal List<UIButton> _originalPauseMenuButtons = new List<UIButton>();
@@ -941,6 +947,56 @@ namespace NSLTVR
             _vrSubmenuButtons.Add(antiAliasingBtn);
             _antiAliasingButton = antiAliasingBtn;
 
+            // Create Transition Overlay button by cloning _vrOptionsButton.gameObject
+            UIButton transitionOverlayBtn = Instantiate(_vrOptionsButton, listVisualRoot.transform);
+            transitionOverlayBtn.name = "VRTransitionOverlayButton";
+            transitionOverlayBtn.gameObject.SetActive(true);
+            
+            // Clear I2.Loc components and onClick listeners
+            var allComponents8 = transitionOverlayBtn.GetComponentsInChildren<Component>(true);
+            foreach (var comp in allComponents8)
+            {
+                if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
+                {
+                    Destroy(comp);
+                }
+            }
+            
+            // CRITICAL FIX: Remove or update VRButtonLabelKeeper on cloned button to prevent overwriting label
+            var labelKeepers8 = transitionOverlayBtn.GetComponents<VRButtonLabelKeeper>();
+            foreach (var keeper in labelKeepers8)
+            {
+                Destroy(keeper);
+            }
+            
+            Button unityBtn8 = transitionOverlayBtn.GetComponent<Button>();
+            if (unityBtn8 != null)
+            {
+                unityBtn8.onClick.RemoveAllListeners();
+                unityBtn8.onClick.AddListener(() => CycleTransitionOverlay());
+            }
+
+            // Update label to show current Transition Overlay value
+            FieldInfo buttonLabelField8 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (buttonLabelField8 != null)
+            {
+                _transitionOverlayLabel = buttonLabelField8.GetValue(transitionOverlayBtn) as TextMeshPro;
+                if (_transitionOverlayLabel != null)
+                {
+                    _transitionOverlayLabel.text = FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value);
+                    _transitionOverlayLabel.ForceMeshUpdate();
+                }
+            }
+
+            // Add VRButtonLabelKeeper with custom target label for Transition Overlay
+            VRButtonLabelKeeper transitionOverlayKeeper = transitionOverlayBtn.gameObject.AddComponent<VRButtonLabelKeeper>();
+            transitionOverlayKeeper.TargetLabel = FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value);
+
+            // Insert into UIList (after Anti-Aliasing button)
+            listObjects.Add(transitionOverlayBtn.gameObject);
+            _vrSubmenuButtons.Add(transitionOverlayBtn);
+            _transitionOverlayButton = transitionOverlayBtn;
+
             // Call DoLayout() to reposition all buttons
             MethodInfo doLayoutMethod = typeof(UIList).GetMethod("DoLayout", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             if (doLayoutMethod != null)
@@ -1676,6 +1732,67 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Cycles the Transition Overlay value forward through presets and updates the label.
+        /// </summary>
+        internal void CycleTransitionOverlay()
+        {
+            // Find current preset index or default to nearest
+            TransitionOverlayMode current = Plugin.TransitionOverlay.Value;
+            int closestIndex = 0;
+            for (int i = 0; i < transitionOverlayPresets.Length; i++)
+            {
+                if (transitionOverlayPresets[i] == current)
+                {
+                    closestIndex = i;
+                    break;
+                }
+            }
+            
+            // Move to next preset (wrap around)
+            _currentTransitionOverlayPresetIndex = (closestIndex + 1) % transitionOverlayPresets.Length;
+            TransitionOverlayMode newValue = transitionOverlayPresets[_currentTransitionOverlayPresetIndex];
+            
+            Plugin.TransitionOverlay.Value = newValue;
+            
+            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
+            string newLabel = FormatTransitionOverlayLabel(newValue);
+            
+            // Update VRButtonLabelKeeper target
+            if (_transitionOverlayButton != null)
+            {
+                var keeper = _transitionOverlayButton.GetComponent<VRButtonLabelKeeper>();
+                if (keeper != null)
+                {
+                    keeper.TargetLabel = newLabel;
+                }
+                
+                // Also update the TextMeshPro component directly for immediate visual feedback
+                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (buttonLabelField != null)
+                {
+                    TextMeshPro label = buttonLabelField.GetValue(_transitionOverlayButton) as TextMeshPro;
+                    if (label != null)
+                    {
+                        label.text = newLabel;
+                        label.ForceMeshUpdate();
+                    }
+                }
+                
+                // Also check for any Text components in children
+                var textComponents = _transitionOverlayButton.GetComponentsInChildren<Text>(true);
+                foreach (var txt in textComponents)
+                {
+                    if (txt != null && txt.text.Contains("Transition Overlay"))
+                    {
+                        txt.text = newLabel;
+                    }
+                }
+            }
+            
+            OnVRSettingChanged("Transition Overlay", newValue.ToString());
+        }
+
+        /// <summary>
         /// Increases the World Scale value through presets and updates the label.
         /// </summary>
         internal void IncrementWorldScale()
@@ -1814,16 +1931,35 @@ namespace NSLTVR
         /// </summary>
         private string FormatRenderScaleLabel(float scale)
         {
-            return "Render Scale: < " + scale.ToString("0.##") + "x >";
+            return "Render Scale: " + scale.ToString("0.##") + "x";
         }
 
         /// <summary>
         /// Formats the Anti-Aliasing label for display on the button.
-        /// Example: "Anti-Aliasing: < FXAA3Console >"
+        /// Example: "Anti-Aliasing: FXAA3Console"
         /// </summary>
         private string FormatAntiAliasingLabel(string mode)
         {
-            return "Anti-Aliasing: < " + mode + " >";
+            return "Anti-Aliasing: " + mode;
+        }
+
+        /// <summary>
+        /// Formats the Transition Overlay label for display on the button.
+        /// Example: "Transition Overlay: None", "Transition Overlay: Transparent", "Transition Overlay: Opaque"
+        /// </summary>
+        private string FormatTransitionOverlayLabel(TransitionOverlayMode mode)
+        {
+            switch (mode)
+            {
+                case TransitionOverlayMode.None:
+                    return "Transition Overlay: None";
+                case TransitionOverlayMode.Transparent:
+                    return "Transition Overlay: Transparent";
+                case TransitionOverlayMode.Opaque:
+                    return "Transition Overlay: Opaque";
+                default:
+                    return "Transition Overlay: None";
+            }
         }
 
         /// <summary>
@@ -2046,6 +2182,7 @@ namespace NSLTVR
                                 currentText.IndexOf("Desktop View", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Render Scale", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Anti-Aliasing", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                currentText.IndexOf("Transition Overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 // Only assign if text is actually different to prevent mesh rebuilds/jitter
@@ -2258,6 +2395,13 @@ namespace NSLTVR
                 if (__instance.gameObject.name == "VRAntiAliasingButton")
                 {
                     manager.CycleAntiAliasing();
+                    return true; // Allow native UIButton.OnClick() to play SFXOnClick
+                }
+                
+                // Check if this is the Transition Overlay button - handle it specially before generic blocking
+                if (__instance.gameObject.name == "VRTransitionOverlayButton")
+                {
+                    manager.CycleTransitionOverlay();
                     return true; // Allow native UIButton.OnClick() to play SFXOnClick
                 }
                 

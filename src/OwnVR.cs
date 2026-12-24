@@ -808,9 +808,101 @@ namespace NSLTVR
             return ls != null && ls.gameObject.activeInHierarchy;
         }
 
+        private static Dictionary<UnityEngine.UI.Graphic, bool> _loadingScreenGraphicCache = new Dictionary<UnityEngine.UI.Graphic, bool>();
+        private static Canvas _overlayCanvas;
+
+        private static void UpdateLoadingScreenBackground(TransitionOverlayMode mode)
+        {
+            // Process UiLoadingScreen
+            var ls = Playful.SuperLucky.Ui.UiLoadingScreen.Instance;
+            if (ls != null)
+            {
+                var graphics = ls.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
+                foreach (var g in graphics)
+                {
+                    // Cache initial enabled state for ALL graphics
+                    if (!_loadingScreenGraphicCache.ContainsKey(g))
+                        _loadingScreenGraphicCache[g] = g.enabled;
+
+                    bool initialEnabled = _loadingScreenGraphicCache[g];
+                    
+                    // Determine if this graphic is text
+                    bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (mode == TransitionOverlayMode.None)
+                    {
+                        g.enabled = false;
+                        g.canvasRenderer.SetAlpha(0f);
+                    }
+                    else if (mode == TransitionOverlayMode.Transparent)
+                    {
+                        g.enabled = isText ? initialEnabled : false;
+                        g.canvasRenderer.SetAlpha(isText ? 1f : 0f);
+                    }
+                    else // Opaque
+                    {
+                        g.enabled = initialEnabled;
+                        g.canvasRenderer.SetAlpha(1f);
+                    }
+                }
+            }
+
+            // Process OverlayCanvas (hub level-transition canvas)
+            if (_overlayCanvas == null)
+            {
+                var canvases = UnityEngine.Object.FindObjectsOfType<Canvas>();
+                foreach (var cv in canvases)
+                {
+                    if (cv.name == "OverlayCanvas")
+                    {
+                        _overlayCanvas = cv;
+                        break;
+                    }
+                }
+            }
+
+            if (_overlayCanvas != null)
+            {
+                var overlayGraphics = _overlayCanvas.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
+                foreach (var g in overlayGraphics)
+                {
+                    // Cache initial enabled state for ALL graphics
+                    if (!_loadingScreenGraphicCache.ContainsKey(g))
+                        _loadingScreenGraphicCache[g] = g.enabled;
+
+                    bool initialEnabled = _loadingScreenGraphicCache[g];
+
+                    if (mode == TransitionOverlayMode.Opaque)
+                    {
+                        g.enabled = initialEnabled;
+                        g.canvasRenderer.SetAlpha(1f);
+                    }
+                    else // None or Transparent
+                    {
+                        g.enabled = false;
+                        g.canvasRenderer.SetAlpha(0f);
+                    }
+                }
+            }
+        }
+
         private void UpdateLoadingOverlay(Vector3 headPos, Quaternion headRot)
         {
+            var mode = Plugin.TransitionOverlay.Value;
+            UpdateLoadingScreenBackground(mode);
+            
             if (s_overlay == 0) return;
+            
+            if (mode == TransitionOverlayMode.None)
+            {
+                if (_overlayShown)
+                {
+                    OpenVR.Overlay.HideOverlay(s_overlay);
+                    _overlayShown = false;
+                }
+                return;
+            }
+            
             bool want = LoadingScreenUp();
             if (IsWine) { UpdateLoadingOverlayWine(want, headPos, headRot); return; }
             if (want && !_overlayShown)
@@ -1494,7 +1586,8 @@ namespace NSLTVR
             _panel.transform.localRotation = yaw;
             _panel.transform.localScale = new Vector3(w, w * UiH / UiW, 1f);
             var rend = _panel.GetComponent<Renderer>();
-            bool panelOn = !_overlayShown;   // while the loading overlay shows the same image, hide the in-world panel
+            bool hideForTransition = Plugin.TransitionOverlay.Value == TransitionOverlayMode.None && LoadingScreenUp();
+            bool panelOn = !_overlayShown && !hideForTransition;   // while the loading overlay shows the same image, hide the in-world panel
             if (_panel.activeSelf != panelOn) _panel.SetActive(panelOn);
             if (panelOn && !rend.enabled) rend.enabled = true;   // the game's LOD system likes to switch renderers off
         }
