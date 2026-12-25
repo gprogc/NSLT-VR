@@ -185,7 +185,7 @@ so the mod does what the SteamVR plugin did before Unity had VR built in:
 
 ## Support
 
-If you enjoy the mod, you can buy me a coffee on **[Ko-fi](https://ko-fi.com/technewsguy)**. Thank you!
+If you enjoyed the mod, you can support the creator of the original VR Mod (technewsguy) on **[Ko-fi](https://ko-fi.com/technewsguy)**.
 
 ## Credits
 
