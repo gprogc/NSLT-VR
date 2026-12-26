@@ -45,6 +45,7 @@ namespace NSLTVR
         private UIButton _renderScaleButton;
         private UIButton _antiAliasingButton;
         private UIButton _transitionOverlayButton;
+        private UIButton _statusHudButton;
         private TextMeshPro _worldScaleLabel;
         private TextMeshPro _cameraModeLabel;
         private TextMeshPro _snapAngleLabel;
@@ -52,6 +53,7 @@ namespace NSLTVR
         private TextMeshPro _renderScaleLabel;
         private TextMeshPro _antiAliasingLabel;
         private TextMeshPro _transitionOverlayLabel;
+        private TextMeshPro _statusHudLabel;
         
         // World Scale preset values for interactive selector
         private static readonly float[] worldScalePresets = { 1f, 3f, 5f, 8f, 10f, 12f, 15f, 20f, 25f };
@@ -81,7 +83,11 @@ namespace NSLTVR
         // Transition Overlay preset values for interactive selector
         private static readonly TransitionOverlayMode[] transitionOverlayPresets = { TransitionOverlayMode.None, TransitionOverlayMode.Transparent, TransitionOverlayMode.Opaque };
         private int _currentTransitionOverlayPresetIndex = 0; // Default to None (index 0)
-        
+
+        // Status HUD preset values for interactive selector
+        private static readonly StatusHudMode[] statusHudPresets = { StatusHudMode.Enabled, StatusHudMode.Disabled };
+        private int _currentStatusHudPresetIndex = 0; // Default to Enabled (index 0)
+
         // Original pause menu buttons to restore when closing sub-menu
         internal List<UIButton> _originalPauseMenuButtons = new List<UIButton>();
         
@@ -936,6 +942,10 @@ namespace NSLTVR
             // Create Anti-Aliasing button using helper method
             CreateVRSubmenuButton("VRAntiAliasingButton", CycleAntiAliasing, FormatAntiAliasingLabel(Plugin.EyeAntiAliasing.Value),
                 ref _antiAliasingButton, ref _antiAliasingLabel, listObjects, listVisualRoot.transform);
+
+            // Create Status HUD button using helper method
+            CreateVRSubmenuButton("VRStatusHudButton", CycleStatusHud, FormatStatusHudLabel(Plugin.StatusHud.Value),
+                ref _statusHudButton, ref _statusHudLabel, listObjects, listVisualRoot.transform);
 
             // Create Transition Overlay button using helper method
             CreateVRSubmenuButton("VRTransitionOverlayButton", CycleTransitionOverlay, FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value),
@@ -2060,6 +2070,67 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Cycles the Status HUD value forward through presets and updates the label.
+        /// </summary>
+        internal void CycleStatusHud()
+        {
+            // Find current preset index or default to nearest
+            StatusHudMode current = Plugin.StatusHud.Value;
+            int closestIndex = 0;
+            for (int i = 0; i < statusHudPresets.Length; i++)
+            {
+                if (statusHudPresets[i] == current)
+                {
+                    closestIndex = i;
+                    break;
+                }
+            }
+            
+            // Move to next preset (wrap around)
+            _currentStatusHudPresetIndex = (closestIndex + 1) % statusHudPresets.Length;
+            StatusHudMode newValue = statusHudPresets[_currentStatusHudPresetIndex];
+            
+            Plugin.StatusHud.Value = newValue;
+            
+            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
+            string newLabel = FormatStatusHudLabel(newValue);
+            
+            // Update VRButtonLabelKeeper target
+            if (_statusHudButton != null)
+            {
+                var keeper = _statusHudButton.GetComponent<VRButtonLabelKeeper>();
+                if (keeper != null)
+                {
+                    keeper.TargetLabel = newLabel;
+                }
+                
+                // Also update the TextMeshPro component directly for immediate visual feedback
+                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (buttonLabelField != null)
+                {
+                    TextMeshPro label = buttonLabelField.GetValue(_statusHudButton) as TextMeshPro;
+                    if (label != null)
+                    {
+                        label.text = newLabel;
+                        label.ForceMeshUpdate();
+                    }
+                }
+                
+                // Also check for any Text components in children
+                var textComponents = _statusHudButton.GetComponentsInChildren<Text>(true);
+                foreach (var txt in textComponents)
+                {
+                    if (txt != null && txt.text.Contains("Status HUD"))
+                    {
+                        txt.text = newLabel;
+                    }
+                }
+            }
+            
+            OnVRSettingChanged("Status HUD", newValue.ToString());
+        }
+
+        /// <summary>
         /// Formats the World Scale value.
         /// Example: "World Scale: 1", "World Scale: 1/3", "World Scale: 1/12"
         /// </summary>
@@ -2156,6 +2227,23 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Formats the Status HUD label for display on the button.
+        /// Example: "Status HUD: Enabled", "Status HUD: Disabled"
+        /// </summary>
+        private string FormatStatusHudLabel(StatusHudMode mode)
+        {
+            switch (mode)
+            {
+                case StatusHudMode.Enabled:
+                    return "Status HUD: Enabled";
+                case StatusHudMode.Disabled:
+                    return "Status HUD: Disabled";
+                default:
+                    return "Status HUD: Enabled";
+            }
+        }
+
+        /// <summary>
         /// Updates the World Scale button label with current value and visual bar.
         /// </summary>
         private void UpdateWorldScaleLabel()
@@ -2248,7 +2336,14 @@ namespace NSLTVR
                             PlayButtonClickSound(_antiAliasingButton);
                         }
                         break;
-                    case 6: // Transition Overlay
+                    case 6: // Status HUD
+                        if (_statusHudButton != null)
+                        {
+                            CycleStatusHud();
+                            PlayButtonClickSound(_statusHudButton);
+                        }
+                        break;
+                    case 7: // Transition Overlay
                         if (_transitionOverlayButton != null)
                         {
                             CycleTransitionOverlay();
@@ -2504,6 +2599,7 @@ namespace NSLTVR
                                 currentText.IndexOf("Render Scale", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Anti-Aliasing", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Transition Overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                currentText.IndexOf("Status HUD", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 // Only assign if text is actually different to prevent mesh rebuilds/jitter
@@ -2796,6 +2892,14 @@ namespace NSLTVR
                 if (__instance.gameObject.name == "VRTransitionOverlayButton")
                 {
                     manager.CycleTransitionOverlay();
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
+                }
+                
+                // Check if this is the Status HUD button - handle it specially before generic blocking
+                if (__instance.gameObject.name == "VRStatusHudButton")
+                {
+                    manager.CycleStatusHud();
                     VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
                     return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }
