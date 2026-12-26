@@ -5,7 +5,7 @@
 - 'VR Options' sub-menu available in the Pause menu to change VR settings.
 - 'Snap' camera movement option for comfort (Camera Mode is set to Snap by default but it can be changed to 'Smooth' in the VR Options menu).
 - Ability to Zoom-in/Zoom-out via grab buttons.
-- Multiple World Scale presets in the VR Options menu (by default set to 1/15 to give similar dioarama look of Lucky's Tale VR).
+- Multiple World Scale presets in the VR Options menu (by default set to 1/12 to give similar dioarama look of Lucky's Tale VR).
 - Disabled MSAA to remove shimmering.
 - Desktop View in VR Options menu (default to 'Mirror' but can be set to 'Spectator').
 - Render Scales presets that can be choosen in the VR Options menu (0.6x, 0.8x, 1x, 1.2x, 1.4x, 1.5x)
