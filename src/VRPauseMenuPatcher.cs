@@ -691,8 +691,6 @@ namespace NSLTVR
                         }
                     }
                     
-
-                    
                     // Cache PlayableDirector components for page flip animations
                     // Search under controllerTransform.root (same scope as diagnostic dump)
                     var directors = root.GetComponentsInChildren<UnityEngine.Playables.PlayableDirector>(true);
@@ -2816,18 +2814,32 @@ namespace NSLTVR
             // CRITICAL FIX: Decrement suppress back frames counter every frame
             manager.DecrementSuppressBackFrames();
 
+            // CRITICAL FIX: Check for Escape key FIRST before any early returns
+            // This ensures Escape always works to close VR panel, even during suppress frames
+            bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
+            
             // CRITICAL FIX: Block native close/resume when suppress frames are active and R3 is not pressed
             // This prevents the pause book from closing immediately after pressing B in VR Options
-            if (manager._suppressBackFrames > 0 && !VRControllers.Right.StickClick)
+            // BUT allow Escape to proceed even during suppress frames
+            if (manager._suppressBackFrames > 0 && !VRControllers.Right.StickClick && !escapePressed)
             {
-                return false; // Block native Update() to prevent resume/close
+                return false; // Block native Update() to prevent resume/close, except for Escape
             }
 
             // CRITICAL FIX: Guarantee HandleVRSubmenuInput() runs when _panelOpen is true (unless R3/StickClick is pressed)
             // If B closes the VR sub-menu, return false from Prefix for that frame to prevent native Update() from acting on the same press
-            if (manager._panelOpen && !VRControllers.Right.StickClick)
+            // BUT allow Escape to close the panel even during suppress frames
+            if ((manager._panelOpen || escapePressed) && !VRControllers.Right.StickClick)
             {
                 bool panelWasOpen = manager._panelOpen;
+                
+                // If Escape is pressed and panel is open, close it immediately
+                if (escapePressed && panelWasOpen)
+                {
+                    manager.CloseVRPanel();
+                    return false; // Block native Update() to prevent resume/close on the same Escape press
+                }
+                
                 manager.HandleVRSubmenuInput();
                 
                 // If B was pressed and panel is now closed, return false to prevent native Update() from acting on that same press
@@ -2990,21 +3002,26 @@ namespace NSLTVR
 
         private void Update()
         {
+            // CRITICAL FIX: Check for Escape key FIRST, before any early returns
+            // This ensures Escape always works to close VR panel, even during suppress frames
+            bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
+            
             // CRITICAL FIX: Block/intercept the specific native back/cancel/close/unpause caller (or InControl Cancel/Back consumption)
             // ONLY while _panelOpen || _suppressBackFrames > 0, while still allowing R3 (StickClick) to close the pause book
+            // BUT allow Escape to proceed even during suppress frames
             if (Manager != null && (Manager._panelOpen || Manager._suppressBackFrames > 0))
             {
-                // Only allow R3 (StickClick) to proceed - block all other input including B and Cancel
-                if (!VRControllers.Right.StickClick)
+                // Only allow R3 (StickClick) or Escape to proceed - block all other input including B and Cancel
+                if (!VRControllers.Right.StickClick && !escapePressed)
                 {
-                    return; // Block all input while panel is open or suppress frames are active, except R3
+                    return; // Block all input while panel is open or suppress frames are active, except R3 and Escape
                 }
             }
 
-            // Check for Escape key (keyboard fallback)
-            if (Input.GetKeyDown(KeyCode.Escape))
+            // Handle Escape key (keyboard fallback) - always process if pressed
+            if (escapePressed)
             {
-                if (Manager != null)
+                if (Manager != null && Manager._panelOpen)
                 {
                     Manager.CloseVRPanel();
                 }
@@ -3016,43 +3033,46 @@ namespace NSLTVR
             {
                 if (!EnsureCacheValid())
                 {
-                    return;
+                    // CRITICAL FIX: Don't early return if cache is invalid - continue to auto-close check
+                    // This prevents trapping B/Escape state when reflection cache fails
                 }
-
-                // Check B button action using cached members
-                if (_cachedBProp != null && _cachedActions != null)
+                else
                 {
-                    object bAction = _cachedBProp.GetValue(_cachedActions, null);
-                    if (bAction != null && _cachedWasPressedMethod != null)
+                    // Check B button action using cached members
+                    if (_cachedBProp != null && _cachedActions != null)
                     {
-                        bool wasPressed = (bool)_cachedWasPressedMethod.Invoke(bAction, null);
-                        if (wasPressed)
+                        object bAction = _cachedBProp.GetValue(_cachedActions, null);
+                        if (bAction != null && _cachedWasPressedMethod != null)
                         {
-                            // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
-                            if (Manager != null && Manager._panelOpen)
+                            bool wasPressed = (bool)_cachedWasPressedMethod.Invoke(bAction, null);
+                            if (wasPressed)
                             {
-                                Manager.CloseVRPanel();
+                                // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
+                                if (Manager != null && Manager._panelOpen)
+                                {
+                                    Manager.CloseVRPanel();
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
-                }
 
-                // Check Cancel action as fallback using cached members
-                if (_cachedCancelProp != null && _cachedActions != null)
-                {
-                    object cancelAction = _cachedCancelProp.GetValue(_cachedActions, null);
-                    if (cancelAction != null && _cachedCancelWasPressedMethod != null)
+                    // Check Cancel action as fallback using cached members
+                    if (_cachedCancelProp != null && _cachedActions != null)
                     {
-                        bool wasPressed = (bool)_cachedCancelWasPressedMethod.Invoke(cancelAction, null);
-                        if (wasPressed)
+                        object cancelAction = _cachedCancelProp.GetValue(_cachedActions, null);
+                        if (cancelAction != null && _cachedCancelWasPressedMethod != null)
                         {
-                            // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
-                            if (Manager != null && Manager._panelOpen)
+                            bool wasPressed = (bool)_cachedCancelWasPressedMethod.Invoke(cancelAction, null);
+                            if (wasPressed)
                             {
-                                Manager.CloseVRPanel();
+                                // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
+                                if (Manager != null && Manager._panelOpen)
+                                {
+                                    Manager.CloseVRPanel();
+                                }
+                                return;
                             }
-                            return;
                         }
                     }
                 }
