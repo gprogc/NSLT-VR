@@ -10,6 +10,7 @@
 - Desktop View in VR Options menu (default to 'Mirror' but can be set to 'Spectator').
 - Render Scales presets that can be choosen in the VR Options menu (0.6x, 0.8x, 1x, 1.2x, 1.4x, 1.5x)
 - Anti-Aliasing options available in the VR Options menu ("Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA").
+- Option to disable/enable character status HUD.
 - By default it hides black rectangle overlay that appears during transitions.
 - Change vertical orbit around the character to be a circular arc like in other third-person games.
 
