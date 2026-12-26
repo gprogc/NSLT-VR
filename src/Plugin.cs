@@ -147,7 +147,7 @@ namespace NSLTVR
             StickAxis = Config.Bind("Controllers", "StickAxis", 0,
                 "Which OpenVR controller axis (0-4) is used as the thumbstick. 0 works for Index/Touch/Vive under SteamVR's legacy bindings; change only if the stick doesn't move Lucky (see the [L]/[R] lines in the log).");
             HapticStrength = Config.Bind("Controllers", "HapticStrength", 1f, "Controller vibration strength (0 = off, 1 = full).");
-            LogControllerButtons = Config.Bind("Controllers", "LogButtons", true, "Log raw controller button/axis state whenever a button changes (for troubleshooting mappings).");
+            LogControllerButtons = Config.Bind("Controllers", "LogButtons", false, "Log raw controller button/axis state whenever a button changes (for troubleshooting mappings).");
 
             HeadsetScreenshotMinutes = Config.Bind("Debug", "HeadsetScreenshotMinutes", 0f,
                 "For troubleshooting: save a SteamVR screenshot of the real headset view every 15 s for this many minutes after launch (0 = off). Saved to BepInEx\\nsltvr_snapshots.");
