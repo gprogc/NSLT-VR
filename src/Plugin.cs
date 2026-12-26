@@ -86,6 +86,7 @@ namespace NSLTVR
         internal static ConfigEntry<float> HapticStrength;
         internal static ConfigEntry<bool> LogControllerButtons;
         // Debug
+        internal static ConfigEntry<bool> LogPerformanceStats;
 
         private void Awake()
         {
@@ -168,6 +169,7 @@ namespace NSLTVR
             HideScreenGrabEffects = Config.Bind("Camera", "HideScreenGrabEffects", true,
                 "Hide effects that copy the screen (e.g. in Veggie Village) from the VR view. They reuse the desktop camera's picture, which shows as a faint ghost over everything in VR.");
             OwnFlipV = Config.Bind("Debug", "OwnFlipV", true, "Stage 4: flip the eye images vertically when handing them to SteamVR (set false if the view is upside down).");
+            LogPerformanceStats = Config.Bind("Debug", "LogPerformanceStats", false, "Log OWNVR FPS, submit counts, and render-thread timing every 10 seconds (troubleshooting only).");
 
             try
             {

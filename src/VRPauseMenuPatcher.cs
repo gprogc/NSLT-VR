@@ -420,7 +420,7 @@ namespace NSLTVR
             // Fallback: if we couldn't identify Game Options by label, try multiple strategies
             if (templateButton == null)
             {
-                Plugin.Log.LogWarning("VRPauseMenu: Could not find Game Options by label, trying fallback strategies");
+                // Plugin.Log.LogWarning("VRPauseMenu: Could not find Game Options by label, trying fallback strategies");
                 
                 // Strategy 1: Try to find by checking button child labels with more flexible matching
                 for (int i = 0; i < rootMenuOptions.Length; i++)
@@ -451,7 +451,7 @@ namespace NSLTVR
                 // Strategy 2: Use the third button (index 2) as Game Options, or last valid one
                 if (templateButton == null)
                 {
-                    Plugin.Log.LogWarning("VRPauseMenu: Child label match failed, falling back to index-based selection (index 2)");
+                    // Plugin.Log.LogWarning("VRPauseMenu: Child label match failed, falling back to index-based selection (index 2)");
                     for (int i = 0; i < rootMenuOptions.Length; i++)
                     {
                         var option = rootMenuOptions.GetValue(i);
