@@ -3,16 +3,16 @@
 ## This fork includes these additional features to the original VR Mod by technewsguy:
 
 - 'VR Options' sub-menu available in the Pause menu to change VR settings.
-- 'Snap' camera movement option for comfort (Camera Mode is set to Snap by default but it can be changed to 'Smooth' in the VR Options menu).
+- 'Snap' camera movement option for comfort (CameraMode is set to Snap by default but it can be changed to 'Smooth' in the VR Options menu).
 - Ability to Zoom-in/Zoom-out via grab buttons.
 - Multiple World Scale presets in the VR Options menu (by default set to 1/12 to give similar dioarama look of Lucky's Tale VR).
-- Disabled MSAA to remove shimmering.
+- Disable MSAA to remove shimmering.
 - Desktop View in VR Options menu (default to 'Mirror' but can be set to 'Spectator').
-- Render Scales presets that can be choosen in the VR Options menu (0.6x, 0.8x, 1x, 1.2x, 1.4x, 1.5x)
+- Render Scale presets that can be choosen in the VR Options menu (0.6x, 0.8x, 1x, 1.2x, 1.4x, 1.5x)
 - Anti-Aliasing options available in the VR Options menu ("Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA").
 - Option to disable/enable character status HUD.
 - By default it hides black rectangle overlay that appears during transitions.
-- Change vertical orbit around the character to be a circular arc like in other third-person games.
+- Change vertical orbit around the character to be a circular arc similar to other third-person games.
 
 ## Screenshoots
 <img width="1183" height="774" alt="vr_options_1" src="https://github.com/user-attachments/assets/155ff93f-06c7-4166-93bf-aa95bb175c38" />
