@@ -92,7 +92,7 @@ namespace NSLTVR
         private PropertyInfo _closeActionProp;
         
         // Controller input state for B button, A button, and stick navigation
-        private bool _lastBPressed;
+        internal bool _lastBPressed;
         private bool _lastAPressed;
 
         // CRITICAL FIX: Suppress native back/cancel action for N frames after closing VR panel
@@ -102,6 +102,24 @@ namespace NSLTVR
         // CRITICAL FIX: Guard flag to prevent VRPauseMenuLifecycleWatcher.OnDisable from clearing
         // _originalPauseMenuButtons while CloseVRPanel() is actively running.
         private static bool _isClosingPanel;
+
+        // CRITICAL FIX: Guard flag to prevent Timeline ActivationMixerPlayable.SettingActive from
+        // triggering OnDisable/OnDestroy that clears _panelOpen before B button can be processed.
+        // Set to true during Timeline page-flip animations to ignore lifecycle callbacks.
+        private static bool _isTimelineFlipping;
+
+        // Multi-header tracking: collect ALL TMP_Text headers matching "main menu" or "pause menu"
+        private class HeaderInfo
+        {
+            public TMPro.TMP_Text tmpText;
+            public string originalText;
+            public List<Component> iLocComponents = new List<Component>();
+        }
+        private List<HeaderInfo> _collectedHeaders = new List<HeaderInfo>();
+        
+        // Cached PlayableDirector components for page flip animations
+        private UnityEngine.Playables.PlayableDirector _flutterPagesForward;
+        private UnityEngine.Playables.PlayableDirector _flutterPagesBackward;
 
         // Cached Wwise click sound event names for VR buttons
         internal static string _clickSfxEvent = null;
@@ -139,7 +157,6 @@ namespace NSLTVR
                     
                     if (_akPostEventMethod != null && _akRegisterGameObjMethod != null)
                     {
-                        Plugin.Log.LogDebug("[NSLTVR] AkSoundEngine methods cached successfully");
                         return;
                     }
                 }
@@ -248,9 +265,6 @@ namespace NSLTVR
                 Plugin.Log.LogError("[NSLTVR] Error playing UI sound '" + eventName + "': " + ex.Message);
             }
         }
-
-        // Track when CloseVRPanel was called for OnDisable stack trace logging
-        internal static float _lastCloseRealtime = -100f;
 
         // CRITICAL FIX: Saved NavBackAction GameObject from UIList so we can disable it while
         // the VR sub-panel is open, preventing native Back/Cancel from closing the entire pause book.
@@ -373,23 +387,54 @@ namespace NSLTVR
                 }
             }
 
-            // Fallback: if we couldn't identify Game Options by label, use the second-to-last option
-            // (typical order: Resume, World Select, Game Options, Main Menu, Quit)
+            // Fallback: if we couldn't identify Game Options by label, try multiple strategies
             if (templateButton == null)
             {
-                Plugin.Log.LogWarning("VRPauseMenu: Could not find Game Options by label, falling back to index-based selection");
+                Plugin.Log.LogWarning("VRPauseMenu: Could not find Game Options by label, trying fallback strategies");
+                
+                // Strategy 1: Try to find by checking button child labels with more flexible matching
                 for (int i = 0; i < rootMenuOptions.Length; i++)
                 {
                     var option = rootMenuOptions.GetValue(i);
                     UIButton btn = menuButtonProp.GetValue(option, null) as UIButton;
-                    if (btn != null && btn.gameObject.activeInHierarchy)
+                    if (btn == null) continue;
+                    
+                    // Check all text components on the button
+                    TextMeshPro[] tmpComponents = btn.GetComponentsInChildren<TextMeshPro>(true);
+                    foreach (var tmp in tmpComponents)
                     {
-                        // Use the third button (index 2) as Game Options, or last valid one
-                        if (i == Math.Min(2, rootMenuOptions.Length - 1))
+                        if (tmp != null && tmp.text != null)
                         {
-                            templateButton = btn;
-                            gameOptionsIndex = i;
-                            break;
+                            string trimmedText = tmp.text.Trim().ToLowerInvariant();
+                            // Match "game options", "options", or "settings" (case-insensitive, trimmed)
+                            if (trimmedText.Contains("game option") || trimmedText.Contains("options") || trimmedText.Contains("settings"))
+                            {
+                                templateButton = btn;
+                                gameOptionsIndex = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (templateButton != null) break;
+                }
+                
+                // Strategy 2: Use the third button (index 2) as Game Options, or last valid one
+                if (templateButton == null)
+                {
+                    Plugin.Log.LogWarning("VRPauseMenu: Child label match failed, falling back to index-based selection (index 2)");
+                    for (int i = 0; i < rootMenuOptions.Length; i++)
+                    {
+                        var option = rootMenuOptions.GetValue(i);
+                        UIButton btn = menuButtonProp.GetValue(option, null) as UIButton;
+                        if (btn != null && btn.gameObject.activeInHierarchy)
+                        {
+                            // Use the third button (index 2) as Game Options, or last valid one
+                            if (i == Math.Min(2, rootMenuOptions.Length - 1))
+                            {
+                                templateButton = btn;
+                                gameOptionsIndex = i;
+                                break;
+                            }
                         }
                     }
                 }
@@ -532,8 +577,8 @@ namespace NSLTVR
                 }
             }
             
-            var tmpComponents = _vrOptionsButton.GetComponentsInChildren<TextMeshPro>(true);
-            foreach (var tmp in tmpComponents)
+            var vrOptionsTmpComponents = _vrOptionsButton.GetComponentsInChildren<TextMeshPro>(true);
+            foreach (var tmp in vrOptionsTmpComponents)
             {
                 if (tmp != null && tmp.text.Contains("Game Option"))
                 {
@@ -599,6 +644,138 @@ namespace NSLTVR
                 Plugin.Log.LogError("[NSLTVR] OpenVRPanel: UIPauseMenuController not found, aborting");
                 return;
             }
+
+            // Task 3: Collect ALL TMP_Text headers matching "main menu" or "pause menu" (case-insensitive, trimmed)
+            try
+            {
+                var transformProp2 = pauseMenuController.GetType().GetProperty("transform");
+                var controllerTransform = transformProp2 != null ? transformProp2.GetValue(pauseMenuController, null) as Transform : null;
+                if (controllerTransform != null)
+                {
+                    // CRITICAL FIX: Search under controllerTransform.root (matching diagnostic dump scope)
+                    var root = controllerTransform.root;
+                    
+                    // Clear previous collection
+                    _collectedHeaders.Clear();
+                    
+                    // Search for ALL TMP_Text components in the entire hierarchy under root
+                    var allTMP = root.GetComponentsInChildren<TMPro.TMP_Text>(true);
+                    
+                    // Collect ALL headers matching "main menu" or "pause menu" (trimmed, case-insensitive)
+                    foreach (var tmp in allTMP)
+                    {
+                        if (tmp != null && tmp.text != null && tmp.text.Length > 0)
+                        {
+                            string trimmedText = tmp.text.Trim();
+                            string lowerText = trimmedText.ToLowerInvariant();
+                            
+                            // Match "main menu" or "pause menu" exactly (case-insensitive, trimmed)
+                            if (lowerText == "main menu" || lowerText == "pause menu")
+                            {
+                                HeaderInfo header = new HeaderInfo();
+                                header.tmpText = tmp;
+                                header.originalText = tmp.text;
+                                
+                                // Cache ALL I2.Loc components on this header's GameObject
+                                var components = tmp.gameObject.GetComponentsInChildren<Component>(true);
+                                foreach (var comp in components)
+                                {
+                                    if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
+                                    {
+                                        header.iLocComponents.Add(comp);
+                                    }
+                                }
+                                
+                                _collectedHeaders.Add(header);
+                            }
+                        }
+                    }
+                    
+
+                    
+                    // Cache PlayableDirector components for page flip animations
+                    // Search under controllerTransform.root (same scope as diagnostic dump)
+                    var directors = root.GetComponentsInChildren<UnityEngine.Playables.PlayableDirector>(true);
+                    foreach (var dir in directors)
+                    {
+                        if (dir != null)
+                        {
+                            string dirName = dir.gameObject.name.ToLowerInvariant();
+                            if (dirName.Contains("flutterpagestimeline") || dirName.Contains("flutterpagesforward"))
+                            {
+                                _flutterPagesForward = dir;
+                            }
+                            else if (dirName.Contains("flutterpagesbackwardstimeline") || dirName.Contains("flutterpagesbackward"))
+                            {
+                                _flutterPagesBackward = dir;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error discovering title: " + ex.Message);
+            }
+
+            // Save original title text and override ALL collected headers with "VR Options"
+            try
+            {
+                // Override all collected headers
+                foreach (var header in _collectedHeaders)
+                {
+                    if (header.tmpText != null)
+                    {
+                        header.tmpText.text = "VR Options";
+                        header.tmpText.ForceMeshUpdate();
+                    }
+                }
+                
+                // Disable ALL I2.Loc components on all collected headers to prevent localization overrides
+                foreach (var header in _collectedHeaders)
+                {
+                    foreach (var comp in header.iLocComponents)
+                    {
+                        var behaviour = comp as Behaviour;
+                        if (behaviour != null)
+                        {
+                            behaviour.enabled = false;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error setting title: " + ex.Message);
+            }
+
+            // Play the forward page flip animation when opening VR Options
+            try
+            {
+                if (_flutterPagesForward != null)
+                {
+                    // CRITICAL FIX: Set guard flag to prevent Timeline ActivationMixerPlayable.SettingActive
+                    // from triggering OnDisable/OnDestroy that clears _panelOpen before B button can be processed.
+                    _isTimelineFlipping = true;
+                    _flutterPagesForward.Play();
+                    // CRITICAL FIX: Keep _isTimelineFlipping active for the duration of the Timeline animation
+                    // by starting a coroutine that clears the flag after the Timeline completes.
+                    StartCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesForward));
+                }
+                else
+                {
+                    Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: FlutterPagesForward PlayableDirector not found");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error playing forward timeline: " + ex.Message);
+                _isTimelineFlipping = false;
+            }
+
+            // CRITICAL FIX: Schedule post-flip re-scan to collect headers that become visible after page flip animation
+            // Search under controllerTransform.root AND UI/UIPawsMenu/Visual/Book (deduplicated)
+            StartCoroutine(RescanHeadersAfterFlip(pauseMenuController));
 
             // Find the UIList field
             FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -888,6 +1065,178 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Shared helper to check if a text component matches header patterns and disable I2.Loc components.
+        /// Returns true if the component was processed as a header.
+        /// </summary>
+        private bool ProcessHeaderComponent(Component textComponent, string text, string parentPath, HashSet<GameObject> seenHeaders)
+        {
+            if (textComponent == null || seenHeaders.Contains(textComponent.gameObject)) return false;
+
+            string lowerText = text != null ? text.Trim().ToLowerInvariant() : "";
+
+            // Check if it matches "main menu" or "pause menu" OR is in a Title/Header path
+            bool isMatch = lowerText.Contains("main menu") || lowerText.Contains("pause menu") ||
+                           parentPath.IndexOf("/Title", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           parentPath.IndexOf("/Header", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           parentPath.IndexOf("/SubTitle", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (!isMatch) return false;
+
+            seenHeaders.Add(textComponent.gameObject);
+
+            // Disable I2.Loc components
+            Component[] allComps = textComponent.GetComponents<Component>();
+            foreach (Component comp in allComps)
+            {
+                if (comp == null) continue;
+                string compName = comp.GetType().FullName;
+                if (compName != null && (compName.Contains("I2.Loc") || compName.Contains("Localization")))
+                {
+                    Behaviour behaviour = comp as Behaviour;
+                    if (behaviour != null)
+                    {
+                        behaviour.enabled = false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Coroutine that waits 2 frames after FlutterPagesForward.Play() then re-scans for headers
+        /// under controllerTransform.root AND UI/UIPawsMenu/Visual/Book (deduplicated).
+        /// Collects both TMP_Text and Text headers that match "main menu"/"pause menu" OR sit in visible/sub-menu Title/Header paths.
+        /// Re-asserts "VR Options" and disables I2.Loc components on those headers.
+        /// </summary>
+        private System.Collections.IEnumerator RescanHeadersAfterFlip(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
+        {
+            // Wait 2 frames for the page flip animation to complete
+            yield return null;
+            yield return null;
+
+            // Build list of search roots: controllerTransform.root AND UI/UIPawsMenu/Visual/Book
+            List<Transform> searchRoots = new List<Transform>();
+            
+            // Add controllerTransform.root
+            if (_vrOptionsButton != null && _vrOptionsButton.transform.root != null)
+            {
+                searchRoots.Add(_vrOptionsButton.transform.root);
+            }
+
+            // Add UI/UIPawsMenu/Visual/Book (resolved from pauseMenuController.transform.root)
+            Transform bookTransform = null;
+            if (pauseMenuController != null && pauseMenuController.transform != null && pauseMenuController.transform.root != null)
+            {
+                bookTransform = pauseMenuController.transform.root.Find("UI/UIPawsMenu/Visual/Book");
+            }
+            
+            // Fallback to GameObject.Find if root search fails
+            if (bookTransform == null)
+            {
+                GameObject bookGO = GameObject.Find("UI/UIPawsMenu/Visual/Book");
+                if (bookGO != null)
+                {
+                    bookTransform = bookGO.transform;
+                }
+            }
+            
+            if (bookTransform != null)
+            {
+                searchRoots.Add(bookTransform);
+            }
+
+            if (searchRoots.Count == 0)
+            {
+                yield break;
+            }
+
+            // Deduplicate headers by GameObject reference
+            HashSet<GameObject> seenHeaders = new HashSet<GameObject>();
+            int newHeadersFound = 0;
+
+            foreach (Transform root in searchRoots)
+            {
+                // Search for TMP_Text components
+                TMP_Text[] allTMP = root.GetComponentsInChildren<TMP_Text>(true);
+                foreach (TMP_Text tmp in allTMP)
+                {
+                    if (tmp == null) continue;
+
+                    string text = tmp.text != null ? tmp.text.Trim() : "";
+                    string parentPath = GetParentPath(tmp.transform);
+
+                    if (ProcessHeaderComponent(tmp, text, parentPath, seenHeaders))
+                    {
+                        // Check if already in _collectedHeaders
+                        bool alreadyCollected = false;
+                        foreach (var header in _collectedHeaders)
+                        {
+                            if (header.tmpText == tmp)
+                            {
+                                alreadyCollected = true;
+                                break;
+                            }
+                        }
+
+                        if (!alreadyCollected)
+                        {
+                            HeaderInfo newHeader = new HeaderInfo();
+                            newHeader.tmpText = tmp;
+                            newHeader.originalText = text;
+                            newHeader.iLocComponents = new List<Component>();
+                            
+                            // Disable I2.Loc components and collect them
+                            Component[] allComps = tmp.GetComponents<Component>();
+                            foreach (Component comp in allComps)
+                            {
+                                if (comp == null) continue;
+                                string compName = comp.GetType().FullName;
+                                if (compName != null && (compName.Contains("I2.Loc") || compName.Contains("Localization")))
+                                {
+                                    Behaviour behaviour = comp as Behaviour;
+                                    if (behaviour != null)
+                                    {
+                                        newHeader.iLocComponents.Add(comp);
+                                    }
+                                }
+                            }
+                            
+                            _collectedHeaders.Add(newHeader);
+                            newHeadersFound++;
+                        }
+
+                        // Re-assert "VR Options"
+                        if (tmp.text != "VR Options")
+                        {
+                            tmp.text = "VR Options";
+                            tmp.ForceMeshUpdate();
+                        }
+                    }
+                }
+
+                // Search for legacy Text components
+                Text[] allText = root.GetComponentsInChildren<Text>(true);
+                foreach (Text txt in allText)
+                {
+                    if (txt == null) continue;
+
+                    string text = txt.text != null ? txt.text.Trim() : "";
+                    string parentPath = GetParentPath(txt.transform);
+
+                    if (ProcessHeaderComponent(txt, text, parentPath, seenHeaders))
+                    {
+                        // Re-assert "VR Options"
+                        if (txt.text != "VR Options")
+                        {
+                            txt.text = "VR Options";
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Helper method to create a VR sub-menu button by cloning the VR Options button template.
         /// This deduplicates the common button creation pattern used for all 7 VR settings buttons.
         /// </summary>
@@ -963,12 +1312,36 @@ namespace NSLTVR
         {
             if (!_panelOpen) return;
 
-            // Record the time when panel was closed for OnDisable stack trace logging
-            _lastCloseRealtime = Time.realtimeSinceStartup;
-
             // CRITICAL FIX: Set guard flag so VRPauseMenuLifecycleWatcher.OnDisable does NOT clear
             // _originalPauseMenuButtons while we are actively restoring them.
             _isClosingPanel = true;
+
+            // Restore pause menu title to original text
+            RestorePauseMenuTitle();
+
+            // Play the backward page flip animation when closing VR Options
+            try
+            {
+                if (_flutterPagesBackward != null)
+                {
+                    // CRITICAL FIX: Set guard flag to prevent Timeline ActivationMixerPlayable.SettingActive
+                    // from triggering OnDisable/OnDestroy that clears _panelOpen before B button can be processed.
+                    _isTimelineFlipping = true;
+                    _flutterPagesBackward.Play();
+                    // CRITICAL FIX: Keep _isTimelineFlipping active for the duration of the Timeline animation
+                    // by starting a coroutine that clears the flag after the Timeline completes.
+                    StartCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesBackward));
+                }
+                else
+                {
+                    Plugin.Log.LogWarning("[NSLTVR] CloseVRPanel: FlutterPagesBackward PlayableDirector not found");
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] CloseVRPanel: Error playing backward timeline: " + ex.Message);
+                _isTimelineFlipping = false;
+            }
 
             try
             {
@@ -1121,7 +1494,8 @@ namespace NSLTVR
                 _panelOpen = false;
 
                 // CRITICAL FIX: Set suppress back frames to prevent native B/Back handler from also triggering resume/close
-                _suppressBackFrames = 6;
+                // Increased to 12 frames to ensure B button release is detected before allowing native close/resume
+                _suppressBackFrames = 12;
 
                 // Return focus to VR Options button and re-select it in the UIList
                 if (_vrOptionsButton != null && EventSystem.current != null)
@@ -1154,6 +1528,42 @@ namespace NSLTVR
             {
                 // CRITICAL FIX: Always clear the guard flag so future OnDisable calls can clean up normally.
                 _isClosingPanel = false;
+            }
+        }
+
+        /// <summary>
+        /// Restores all collected pause menu headers to their original text and re-enables I2.Loc if it was disabled.
+        /// </summary>
+        internal void RestorePauseMenuTitle()
+        {
+            try
+            {
+                // Restore ALL collected headers
+                foreach (var header in _collectedHeaders)
+                {
+                    if (header.tmpText != null && header.originalText != null)
+                    {
+                        header.tmpText.text = header.originalText;
+                        header.tmpText.ForceMeshUpdate();
+                    }
+                    
+                    // Re-enable ALL I2.Loc components on this header
+                    foreach (var comp in header.iLocComponents)
+                    {
+                        var behaviour = comp as Behaviour;
+                        if (behaviour != null)
+                        {
+                            behaviour.enabled = true;
+                        }
+                    }
+                }
+                
+                // Clear cached references
+                _collectedHeaders.Clear();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("[NSLTVR] RestorePauseMenuTitle: Error restoring title: " + ex.Message);
             }
         }
 
@@ -1741,8 +2151,10 @@ namespace NSLTVR
 
             // Check for B button press (right controller) - close sub-menu
             bool bPressed = VRControllers.Right.B;
+            
             if (bPressed && !_lastBPressed)
             {
+                _lastBPressed = bPressed; // Set before returning to prevent double-processing
                 CloseVRPanel();
                 return;
             }
@@ -1961,6 +2373,43 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// LateUpdate guard that re-asserts "VR Options" on all collected headers and disables I2.Loc components
+        /// while the VR panel is open. This prevents the game's localization system or UIPauseMenuController
+        /// from resetting the headers back to "Main Menu" after the page flip animation completes.
+        /// </summary>
+        private void LateUpdate()
+        {
+            if (!_panelOpen || _isClosingPanel) return;
+
+            // Guard ALL collected headers
+            foreach (var header in _collectedHeaders)
+            {
+                if (header.tmpText != null)
+                {
+                    // Re-assert "VR Options" if overwritten
+                    if (header.tmpText.text != "VR Options")
+                    {
+                        string oldText = header.tmpText.text;
+                        header.tmpText.text = "VR Options";
+                        header.tmpText.ForceMeshUpdate();
+                        Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
+                    }
+
+                    // Ensure I2.Loc components remain disabled
+                    foreach (var comp in header.iLocComponents)
+                    {
+                        Behaviour behaviour = comp as Behaviour;
+                        if (behaviour != null && behaviour.enabled)
+                        {
+                            behaviour.enabled = false;
+                            Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Re-disabled I2.Loc component on header: " + comp.GetType().FullName);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// MonoBehaviour attached to the cloned VR Options button that enforces the label text
         /// every frame via LateUpdate(), overriding any localization or UIPauseMenuController resets.
         /// Uses reflection to find all text components (TMP_Text, Text, custom Playful classes)
@@ -2042,12 +2491,23 @@ namespace NSLTVR
                 // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons while CloseVRPanel() is actively running.
                 if (_isClosingPanel) return;
 
+                // CRITICAL FIX: Ignore OnDisable during Timeline page-flip animations.
+                // The Timeline ActivationMixerPlayable calls GameObject.SetActive(false) which triggers OnDisable,
+                // but we want to preserve _panelOpen so B button can still be processed by VRPanelInputHandler.
+                if (_isTimelineFlipping)
+                {
+                    return;
+                }
+
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
                 if (manager != null && manager._panelOpen)
                 {
                     manager._panelOpen = false;
                     manager._vrSubmenuButtons.Clear();
                     // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
+                    
+                    // Restore pause menu title to original text
+                    manager.RestorePauseMenuTitle();
                 }
             }
 
@@ -2056,14 +2516,56 @@ namespace NSLTVR
                 // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons while CloseVRPanel() is actively running.
                 if (_isClosingPanel) return;
 
+                // CRITICAL FIX: Ignore OnDestroy during Timeline page-flip animations.
+                // The Timeline ActivationMixerPlayable may destroy GameObjects during transitions,
+                // but we want to preserve _panelOpen so B button can still be processed.
+                if (_isTimelineFlipping)
+                {
+                    return;
+                }
+
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
                 if (manager != null && manager._panelOpen)
                 {
                     manager._panelOpen = false;
                     manager._vrSubmenuButtons.Clear();
                     // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
+                    
+                    // Restore pause menu title to original text
+                    manager.RestorePauseMenuTitle();
                 }
             }
+        }
+
+        /// <summary>
+        /// Coroutine that clears the _isTimelineFlipping guard flag after a delay.
+        /// This keeps the flag active for the entire duration of the page-flip animation, preventing
+        /// VRPauseMenuLifecycleWatcher.OnDisable from clearing _panelOpen during the async Timeline playback.
+        /// </summary>
+        private System.Collections.IEnumerator ClearTimelineFlipFlagAfterDelay(UnityEngine.Playables.PlayableDirector director)
+        {
+            // Wait for a reasonable duration for the page-flip animation to complete
+            // Typical Timeline animations are 0.5-1.5 seconds, so wait 2 seconds as a safety margin
+            yield return new WaitForSeconds(2.0f);
+            
+            // Clear the guard flag now that the Timeline should have completed
+            _isTimelineFlipping = false;
+        }
+
+        /// <summary>
+        /// Helper method to get the full parent path of a Transform for diagnostic logging.
+        /// </summary>
+        private static string GetParentPath(Transform t)
+        {
+            if (t == null) return "(null)";
+            string path = t.name;
+            Transform parent = t.parent;
+            while (parent != null)
+            {
+                path = parent.name + "/" + path;
+                parent = parent.parent;
+            }
+            return path;
         }
     }
 
@@ -2314,18 +2816,32 @@ namespace NSLTVR
             // CRITICAL FIX: Decrement suppress back frames counter every frame
             manager.DecrementSuppressBackFrames();
 
-            if (!manager._panelOpen) return true; // Allow native Update() to run when panel is closed
+            // CRITICAL FIX: Block native close/resume when suppress frames are active and R3 is not pressed
+            // This prevents the pause book from closing immediately after pressing B in VR Options
+            if (manager._suppressBackFrames > 0 && !VRControllers.Right.StickClick)
+            {
+                return false; // Block native Update() to prevent resume/close
+            }
 
-            // CRITICAL FIX: Handle VR submenu input (B button closes sub-menu, A cycles World Scale)
-            // but allow native Update() to continue running so R3 (pause toggle) can still close the pause book.
-            // We do NOT return false here anymore - instead we let the original method run.
-            manager.HandleVRSubmenuInput();
-            
-            // If B was pressed and panel is now closed, the original Update() will handle it normally.
-            // If R3 was pressed, the original Update() will close the pause book and trigger OnDisable/OnDestroy
-            // on VRPauseMenuLifecycleWatcher, which resets _panelOpen to false.
-            
-            return true; // Allow native Update() to run so R3 can still close the pause book
+            // CRITICAL FIX: Guarantee HandleVRSubmenuInput() runs when _panelOpen is true (unless R3/StickClick is pressed)
+            // If B closes the VR sub-menu, return false from Prefix for that frame to prevent native Update() from acting on the same press
+            if (manager._panelOpen && !VRControllers.Right.StickClick)
+            {
+                bool panelWasOpen = manager._panelOpen;
+                manager.HandleVRSubmenuInput();
+                
+                // If B was pressed and panel is now closed, return false to prevent native Update() from acting on that same press
+                // This prevents the pause book from closing/resuming when B is pressed in VR Options sub-menu
+                if (panelWasOpen && !manager._panelOpen)
+                {
+                    return false; // Block native Update() to prevent resume/close on the same B press
+                }
+                
+                return false; // Block native Update() to prevent resume/close while VR panel is open
+            }
+
+            // Allow native Update() to run when panel is closed or R3 is pressed (to close the pause book)
+            return true;
         }
     }
 
@@ -2474,6 +2990,17 @@ namespace NSLTVR
 
         private void Update()
         {
+            // CRITICAL FIX: Block/intercept the specific native back/cancel/close/unpause caller (or InControl Cancel/Back consumption)
+            // ONLY while _panelOpen || _suppressBackFrames > 0, while still allowing R3 (StickClick) to close the pause book
+            if (Manager != null && (Manager._panelOpen || Manager._suppressBackFrames > 0))
+            {
+                // Only allow R3 (StickClick) to proceed - block all other input including B and Cancel
+                if (!VRControllers.Right.StickClick)
+                {
+                    return; // Block all input while panel is open or suppress frames are active, except R3
+                }
+            }
+
             // Check for Escape key (keyboard fallback)
             if (Input.GetKeyDown(KeyCode.Escape))
             {
@@ -2501,7 +3028,8 @@ namespace NSLTVR
                         bool wasPressed = (bool)_cachedWasPressedMethod.Invoke(bAction, null);
                         if (wasPressed)
                         {
-                            if (Manager != null)
+                            // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
+                            if (Manager != null && Manager._panelOpen)
                             {
                                 Manager.CloseVRPanel();
                             }
@@ -2519,7 +3047,8 @@ namespace NSLTVR
                         bool wasPressed = (bool)_cachedCancelWasPressedMethod.Invoke(cancelAction, null);
                         if (wasPressed)
                         {
-                            if (Manager != null)
+                            // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
+                            if (Manager != null && Manager._panelOpen)
                             {
                                 Manager.CloseVRPanel();
                             }
@@ -2583,8 +3112,14 @@ namespace NSLTVR
             // Block PlayableDirector.Play when panel is open, during suppress frames, and B button is not held
             if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
             {
-                Plugin.Log.LogDebug("[VRPauseMenu] Blocked PlayableDirector.Play on '" + __instance.name + "'");
-                return false; // Prevent original method from running
+                // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive)
+                string goName = __instance.gameObject.name.ToLowerInvariant();
+                bool isAllowed = goName.Contains("flutterpages") || goName.Contains("book") || goName.Contains("flip") || goName.Contains("page");
+                
+                if (!isAllowed)
+                {
+                    return false; // Prevent original method from running
+                }
             }
             
             return true; // Allow original method to run normally
