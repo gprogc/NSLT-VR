@@ -343,7 +343,7 @@ namespace NSLTVR
                 {
                     var sb = new System.Text.StringBuilder();
                     foreach (var comp in best.GetComponents<Component>()) sb.Append(comp.GetType().FullName).Append(' ');
-                    Plugin.Log.LogInfo("OWNVR game camera: " + best.name + " depthTex=" + best.depthTextureMode + " path=" + best.actualRenderingPath + " components: " + sb);
+                    // Plugin.Log.LogInfo("OWNVR game camera: " + best.name + " depthTex=" + best.depthTextureMode + " path=" + best.actualRenderingPath + " components: " + sb);
                 }
                 if (best != null && best != _game3d)
                 {
@@ -481,15 +481,21 @@ namespace NSLTVR
             if (t >= _nextLog)
             {
                 _nextLog = t + 10f;
-                Plugin.Log.LogInfo(string.Format("OWNVR fps={0:0} frames/10s={1} submits={2} submitErrors={3} lastErr={4} game={5}",
-                    1f / Mathf.Max(0.0001f, Time.smoothDeltaTime), _frames, s_submits, s_submitErrors, s_lastErr,
-                    _game3d != null ? _game3d.name : "none"));
+                if (Plugin.LogPerformanceStats != null && Plugin.LogPerformanceStats.Value)
+                {
+                    Plugin.Log.LogInfo(string.Format("OWNVR fps={0:0} frames/10s={1} submits={2} submitErrors={3} lastErr={4} game={5}",
+                        1f / Mathf.Max(0.0001f, Time.smoothDeltaTime), _frames, s_submits, s_submitErrors, s_lastErr,
+                        _game3d != null ? _game3d.name : "none"));
+                }
                 _frames = 0;
                 if (s_tN > 0)
                 {
                     double ms = 1000.0 / System.Diagnostics.Stopwatch.Frequency / s_tN;
-                    Plugin.Log.LogInfo(string.Format("OWNVR timing ms/frame (render thread, {0} frames): submit={1:0.00} handoff={2:0.00} waitGetPoses={3:0.00} poses->submit={4:0.00}",
-                        s_tN, s_tSubmit * ms, s_tHandoff * ms, s_tPoses * ms, s_tGap * ms));
+                    if (Plugin.LogPerformanceStats != null && Plugin.LogPerformanceStats.Value)
+                    {
+                        Plugin.Log.LogInfo(string.Format("OWNVR timing ms/frame (render thread, {0} frames): submit={1:0.00} handoff={2:0.00} waitGetPoses={3:0.00} poses->submit={4:0.00}",
+                            s_tN, s_tSubmit * ms, s_tHandoff * ms, s_tPoses * ms, s_tGap * ms));
+                    }
                     s_tSubmit = s_tHandoff = s_tPoses = s_tGap = 0; s_tN = 0;
                 }
             }
