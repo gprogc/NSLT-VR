@@ -16,6 +16,7 @@ namespace NSLTVR
     public enum DesktopViewMode { Mirror, Spectator }
     public enum ControlsGuideMode { TitleScreenAndPause, TitleScreen, Always, Never }
     public enum TransitionOverlayMode { None, Transparent, Opaque }
+    public enum StatusHudMode { Enabled, Disabled }
 
     [BepInPlugin(Guid, "NSLT-VR", Version)]
     public class Plugin : BaseUnityPlugin
@@ -67,6 +68,7 @@ namespace NSLTVR
         internal static ConfigEntry<float> HubNameSeconds;
         internal static ConfigEntry<bool> RecordUi;
         internal static ConfigEntry<TransitionOverlayMode> TransitionOverlay;
+        internal static ConfigEntry<StatusHudMode> StatusHud;
         // Keys
         internal static ConfigEntry<KeyCode> KeyRecenter;
         internal static ConfigEntry<KeyCode> KeyScaleDown;
@@ -126,6 +128,7 @@ namespace NSLTVR
             RecordUi = Config.Bind("Debug", "RecordUi", false, "Troubleshooting: log each new camera/menu and save pictures of the VR panel and desktop window to BepInEx\\nsltvr_uirec.");
             HeadLockedFade = Config.Bind("UI", "HeadLockedFade", true, "Fade the VR view to black during the game's screen fades / level transitions.");
             TransitionOverlay = Config.Bind("UI", "TransitionOverlay", TransitionOverlayMode.None, "Transition loading screen overlay mode in VR: None, Transparent, or Opaque.");
+            StatusHud = Config.Bind("UI", "StatusHud", StatusHudMode.Enabled, "Show or hide the in-game status/hearts HUD overlay in VR.");
 
             KeyRecenter = Config.Bind("Keys", "Recenter", KeyCode.F8, "Recenter the headset. (Gamepad: hold Back/View and press Left Bumper.)");
             KeyScaleDown = Config.Bind("Keys", "WorldScaleDown", KeyCode.F9, "Decrease world scale.");

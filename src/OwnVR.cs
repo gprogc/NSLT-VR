@@ -475,6 +475,7 @@ namespace NSLTVR
             }
             _input.Update(Recenter);   // motion controllers -> InControl gamepad; both stick clicks recenter; F12 screenshot
             UpdateHubName();
+            UpdateStatusHud();
             KeepUiCamerasOnPanel();
             if (t >= _nextShot && t < Plugin.HeadsetScreenshotMinutes.Value * 60f) { _nextShot = t + 10f; Shot("auto"); }
             if (t >= _nextLog)
@@ -1541,6 +1542,34 @@ namespace NSLTVR
         private System.Reflection.FieldInfo _hubTitleImage;
         private string _hubScene;
         private float _hubArrived;
+
+        private void UpdateStatusHud()
+        {
+            // Re-resolve FlatscreenHUDCamera.Instance and its Camera each time (treat destroyed/Unity-null cameras as stale)
+            var hud = FlatscreenHUDCamera.Instance;
+            Camera hudCam = null;
+            if (hud != null && hud.Camera != null && !ReferenceEquals(hud.Camera, null))
+            {
+                hudCam = hud.Camera;
+            }
+            
+            if (Plugin.StatusHud.Value == StatusHudMode.Disabled)
+            {
+                // Force hudCam.enabled = false every frame when disabled
+                if (hudCam != null)
+                {
+                    hudCam.enabled = false;
+                }
+            }
+            else
+            {
+                // Ensure hudCam.enabled = true when enabled
+                if (hudCam != null)
+                {
+                    hudCam.enabled = true;
+                }
+            }
+        }
 
         private void UpdateHubName()
         {
