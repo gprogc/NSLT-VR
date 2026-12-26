@@ -15,7 +15,8 @@
 
 ## Screenshoots
 <img width="1183" height="774" alt="vr_options_1" src="https://github.com/user-attachments/assets/155ff93f-06c7-4166-93bf-aa95bb175c38" />
-<img width="961" height="791" alt="vr_options_2" src="https://github.com/user-attachments/assets/f1aaa897-a642-44ed-9f84-3d650e50bfe2" />
+<img width="1287" height="858" alt="vr_options_2" src="https://github.com/user-attachments/assets/49c53964-9fdc-4777-8560-1e7d023a4c69" />
+
 
 Play **New Super Lucky's Tale** (Steam, Windows) in a SteamVR headset, in the style of the original *Lucky's Tale* VR:
 you look down on a living diorama in true 3D while Lucky runs around in front of you.
