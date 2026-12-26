@@ -117,6 +117,9 @@ namespace NSLTVR
         }
         private List<HeaderInfo> _collectedHeaders = new List<HeaderInfo>();
         
+        // Cached UIList reference for performance
+        private UIList _cachedUIList;
+        
         // Cached PlayableDirector components for page flip animations
         private UnityEngine.Playables.PlayableDirector _flutterPagesForward;
         private UnityEngine.Playables.PlayableDirector _flutterPagesBackward;
@@ -281,6 +284,24 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Clears all scene references to prevent stale state when the pause menu is destroyed.
+        /// Called from OnDestroy() to ensure clean state for future pause menu sessions.
+        /// </summary>
+        internal void ClearSceneReferences()
+        {
+            _pauseMenuController = null;
+            _vrOptionsButton = null;
+            _savedNavBackActionGO = null;
+            _flutterPagesForward = null;
+            _flutterPagesBackward = null;
+            _lastRegisteredEmitter = null;
+            _cachedUIList = null;
+            _collectedHeaders.Clear();
+            _originalPauseMenuButtons.Clear();
+            _vrSubmenuButtons.Clear();
+        }
+
+        /// <summary>
         /// Injects the VR Options button into the pause menu by cloning Game Options,
         /// inserting it at the correct position in both the visual hierarchy and UIList.ListObjects.
         /// </summary>
@@ -338,6 +359,9 @@ namespace NSLTVR
                 Plugin.Log.LogWarning("VRPauseMenu: _myUIList is null");
                 return;
             }
+
+            // Cache the UIList reference for performance
+            _cachedUIList = uiList;
 
             // Find the list visual root
             FieldInfo listVisualRootField = controllerType.GetField("_myListVisualRoot", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -444,6 +468,13 @@ namespace NSLTVR
             {
                 Plugin.Log.LogWarning("VRPauseMenu: Could not find any template button");
                 return;
+            }
+
+            // Destroy any existing VR Options button to prevent duplicates on repeated Start() calls
+            if (_vrOptionsButton != null)
+            {
+                Destroy(_vrOptionsButton.gameObject);
+                _vrOptionsButton = null;
             }
 
             // Clone the Game Options button
@@ -1536,10 +1567,17 @@ namespace NSLTVR
         {
             try
             {
-                // Restore ALL collected headers
-                foreach (var header in _collectedHeaders)
+                // Restore ALL collected headers (skip null tmpText entries)
+                for (int i = _collectedHeaders.Count - 1; i >= 0; i--)
                 {
-                    if (header.tmpText != null && header.originalText != null)
+                    var header = _collectedHeaders[i];
+                    if (header.tmpText == null)
+                    {
+                        _collectedHeaders.RemoveAt(i);
+                        continue;
+                    }
+                    
+                    if (header.originalText != null)
                     {
                         header.tmpText.text = header.originalText;
                         header.tmpText.ForceMeshUpdate();
@@ -2230,14 +2268,19 @@ namespace NSLTVR
         /// </summary>
         private int GetUIListSelectedIndex()
         {
-            var pauseMenuController = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
-            if (pauseMenuController == null) return -1;
+            // Use cached UIList first, fall back to FindObjectOfType if null
+            UIList uiList = _cachedUIList;
+            if (uiList == null)
+            {
+                var pauseMenuController = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+                if (pauseMenuController == null) return -1;
 
-            FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (uiListField == null) return -1;
+                FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (uiListField == null) return -1;
 
-            UIList uiList = uiListField.GetValue(pauseMenuController) as UIList;
-            if (uiList == null) return -1;
+                uiList = uiListField.GetValue(pauseMenuController) as UIList;
+                if (uiList == null) return -1;
+            }
 
             // Use shared helper for consistent field/property access
             return GetUIListSelectionIndexShared(uiList);
@@ -2379,29 +2422,33 @@ namespace NSLTVR
         {
             if (!_panelOpen || _isClosingPanel) return;
 
-            // Guard ALL collected headers
-            foreach (var header in _collectedHeaders)
+            // Guard ALL collected headers (skip and remove null tmpText entries)
+            for (int i = _collectedHeaders.Count - 1; i >= 0; i--)
             {
-                if (header.tmpText != null)
+                var header = _collectedHeaders[i];
+                if (header.tmpText == null)
                 {
-                    // Re-assert "VR Options" if overwritten
-                    if (header.tmpText.text != "VR Options")
-                    {
-                        string oldText = header.tmpText.text;
-                        header.tmpText.text = "VR Options";
-                        header.tmpText.ForceMeshUpdate();
-                        Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
-                    }
+                    _collectedHeaders.RemoveAt(i);
+                    continue;
+                }
+                
+                // Re-assert "VR Options" if overwritten
+                if (header.tmpText.text != "VR Options")
+                {
+                    string oldText = header.tmpText.text;
+                    header.tmpText.text = "VR Options";
+                    header.tmpText.ForceMeshUpdate();
+                    Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
+                }
 
-                    // Ensure I2.Loc components remain disabled
-                    foreach (var comp in header.iLocComponents)
+                // Ensure I2.Loc components remain disabled
+                foreach (var comp in header.iLocComponents)
+                {
+                    Behaviour behaviour = comp as Behaviour;
+                    if (behaviour != null && behaviour.enabled)
                     {
-                        Behaviour behaviour = comp as Behaviour;
-                        if (behaviour != null && behaviour.enabled)
-                        {
-                            behaviour.enabled = false;
-                            Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Re-disabled I2.Loc component on header: " + comp.GetType().FullName);
-                        }
+                        behaviour.enabled = false;
+                        Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Re-disabled I2.Loc component on header: " + comp.GetType().FullName);
                     }
                 }
             }
@@ -2531,6 +2578,12 @@ namespace NSLTVR
                     
                     // Restore pause menu title to original text
                     manager.RestorePauseMenuTitle();
+                    
+                    // Clear all scene references when panel is not closing and timeline is not flipping
+                    if (!_isClosingPanel && !_isTimelineFlipping)
+                    {
+                        manager.ClearSceneReferences();
+                    }
                 }
             }
         }
@@ -2564,6 +2617,11 @@ namespace NSLTVR
                 parent = parent.parent;
             }
             return path;
+        }
+
+        private void OnDestroy()
+        {
+            ClearSceneReferences();
         }
     }
 
@@ -3092,6 +3150,13 @@ namespace NSLTVR
                     Manager.CloseVRPanel();
                 }
             }
+        }
+
+        private void OnDestroy()
+        {
+            InvalidateCache();
+            _pauseMenuController = null;
+            Manager = null;
         }
     }
 
