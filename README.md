@@ -1,21 +1,4 @@
-# Fork of NSLT-VR (VR mod for New Super Lucky's Tale) by technewsguy
-
-## This fork includes these additional features to the original VR Mod by technewsguy:
-
-- 'VR Options' sub-menu available in the Pause menu to change VR settings.
-- 'Snap' camera movement option for comfort (Camera Mode is set to Snap by default but it can be changed to 'Smooth' in the VR Options menu).
-- Ability to Zoom-in/Zoom-out via grab buttons.
-- Multiple World Scale presets in the VR Options menu (by default set to 1/15 to give similar dioarama look of Lucky's Tale VR).
-- Disabled MSAA to remove shimmering.
-- Desktop View in VR Options menu (default to 'Mirror' but can be set to 'Spectator').
-- Render Scales presets that can be choosen in the VR Options menu (0.6x, 0.8x, 1x, 1.2x, 1.4x, 1.5x)
-- Anti-Aliasing options available in the VR Options menu ("Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA").
-- By default it hides black rectangle overlay that appears during transitions.
-- Change vertical orbit around the character to be a circular arc like in other third-person games.
-
-## Screenshoots
-<img width="1183" height="774" alt="vr_options_1" src="https://github.com/user-attachments/assets/155ff93f-06c7-4166-93bf-aa95bb175c38" />
-<img width="961" height="791" alt="vr_options_2" src="https://github.com/user-attachments/assets/f1aaa897-a642-44ed-9f84-3d650e50bfe2" />
+# NSLT-VR: a VR mod for New Super Lucky's Tale
 
 Play **New Super Lucky's Tale** (Steam, Windows) in a SteamVR headset, in the style of the original *Lucky's Tale* VR:
 you look down on a living diorama in true 3D while Lucky runs around in front of you.
@@ -30,8 +13,7 @@ you look down on a living diorama in true 3D while Lucky runs around in front of
 > Fan-made and unofficial. Not affiliated with or endorsed by Playful. You need your own copy of the game on Steam.
 > No game files are included in this repository.
 
-Support technewsguy:
-[![Support technewsguy on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20mod-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/technewsguy)
+[![Support me on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20mod-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/technewsguy)
 
 ## Requirements
 
@@ -120,7 +102,6 @@ The controllers act as a gamepad, and a real gamepad also works. Grips and track
 | Left controller | | Right controller | |
 |---|---|---|---|
 | Stick | Move | Stick | Camera |
-| Grab | Zoom-Out | Grab | Zoom-In |
 | Stick click | Center camera | Stick click | Pause (Start) |
 | A | Tail swipe (X) | A | Jump / select (A) |
 | B | Interact (Y) | B | Back (B) |
@@ -140,7 +121,6 @@ Click both sticks together to recenter the VR view. The buttons can be remapped 
 | `[Controllers] ShowControllers` / `ControllerVisibility` | true / 0.35 | Ghost controllers and how visible they are |
 | `[Controllers] ControlsGuide` | TitleScreenAndPause | When the button labels show: `TitleScreen`, `Always`, `Never` |
 | `[Camera] SharedReflectionView` | true | Uses the original Lucky's Tale VR shader mode for consistent reflections |
-| `[Camera] EyeMSAA` | 1 | Level of MSAA sample count for VR eye textures (default set to 1 disabling MSAA to avoid shimmering) |
 | `[General] EnableVR` | true | `false` = the normal flat game, with the mod still installed |
 
 ## How it works
@@ -176,7 +156,6 @@ so the mod does what the SteamVR plugin did before Unity had VR built in:
 | `src\OwnHands.cs` | Ghost controllers (SteamVR render models) and button labels |
 | `src\OwnOpaqueGrab.cs` | Per-eye scene copy for water/glass |
 | `src\VRInput.cs` | Controllers → gamepad, haptics |
-| `src\VRPauseMenuPatcher.cs` | VR Options sub-menu from Pause menu |
 | `src\VRController.cs`, `src\BaselineVR.cs` | Old Unity-XR renderer and troubleshooting stages (`[Debug] BaselineStage`) |
 | `input\` | SteamVR Input action manifest and default bindings |
 | `installer\` | Installer/uninstaller (`Setup.cs`) and the SteamVR library listing (`SteamVRTag.cs`) |
@@ -185,7 +164,7 @@ so the mod does what the SteamVR plugin did before Unity had VR built in:
 
 ## Support
 
-If you enjoyed the mod, you can support the creator of the original VR Mod (technewsguy) on **[Ko-fi](https://ko-fi.com/technewsguy)**.
+If you enjoy the mod, you can buy me a coffee on **[Ko-fi](https://ko-fi.com/technewsguy)**. Thank you!
 
 ## Credits
 
@@ -193,7 +172,7 @@ If you enjoyed the mod, you can support the creator of the original VR Mod (tech
 - Valve's [OpenVR SDK](https://github.com/ValveSoftware/openvr)
 - [VookaRaylee](https://github.com/Eusth/VookaRaylee) / [VRGIN](https://github.com/Eusth/VRGIN) by Eusth, the inspiration and reference
 - Written with [Claude Code](https://claude.com/claude-code)
-- [technewsguy](https://github.com/technewsguy) for creating the original VR Mod for New Super Lucky's Tale
+
 ## License
 
 MIT for this mod's code, see [LICENSE](LICENSE). `deps\openvr\openvr_api.cs` is Valve's (BSD-3-Clause).
