@@ -1,4 +1,4 @@
-# Fork of NSLT-VR (VR mod for New Super Lucky's Tale) by technewsguy
+# Fork of NSLT-VR (VR mod for New Super Lucky's Tale by technewsguy)
 
 ## This fork includes these additional features to the original VR Mod by technewsguy:
 
