@@ -177,7 +177,11 @@ namespace NSLTVR
 
             try
             {
-                new Harmony(Guid).PatchAll(typeof(Plugin).Assembly);
+                Harmony harmony = new Harmony(Guid);
+                harmony.PatchAll(typeof(Plugin).Assembly);
+                
+                // Install IntroTimeline skipper patch manually (no [HarmonyPatch] attributes on game types)
+                IntroTimelineSkipper.Install(harmony);
             }
             catch (Exception e)
             {
