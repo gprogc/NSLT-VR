@@ -81,6 +81,50 @@ namespace NSLTVR
         private int _lastRtMsaa = 0;
         private const float RT_RECREATE_COOLDOWN = 0.5f; // 500ms cooldown between recreations
 
+        // Cached reflection lookups for PlayerController (level playability checks)
+        private static bool _playerCtrlLookedUp;
+        private static System.Reflection.PropertyInfo _playerCtrlInstanceProp;
+        private static System.Reflection.PropertyInfo _playerCtrlMovementEnabledProp;
+        private static System.Reflection.PropertyInfo _playerCtrlHasInputLockProp;
+        private static System.Reflection.PropertyInfo _playerCtrlUnderExternalControlProp;
+        private static System.Reflection.PropertyInfo _playerCtrlControllerStateProp;
+
+        // Scene tracking for per-level playability latch
+        private int _lastSceneBuildIndex = -1;
+        private string _lastSceneName = null;
+        private bool _levelPlayable;
+        
+        // Stability window tracking for hub-return snap fix
+        private int _playableFrameCount = 0;
+        private float _sceneEntryTime = -1f;
+        private const int PLAYABLE_STABILITY_FRAMES = 10; // Require 10 consecutive playable frames (normal scenes)
+        private const float PLAYABLE_STABILITY_TIME = 0.75f; // Or 0.75 seconds of unscaled time (normal scenes)
+        private const int HUB_PLAYABLE_STABILITY_FRAMES = 15; // Require 15 consecutive playable frames (hub scenes)
+        private const float HUB_PLAYABLE_STABILITY_TIME = 1.5f; // Or 1.5 seconds of unscaled time (hub scenes)
+        // Character renderer hiding during !IsLevelPlayable() on *_Hub_* scenes
+        private Dictionary<Renderer, bool> _hiddenCharacterRenderers = new Dictionary<Renderer, bool>();
+        private bool _characterRenderersHidden = false;
+        
+        // Intro / flyby camera: separate yaw offset so game auto-yaw doesn't spin the VR rig
+        private float _introYawOffset = 0f;
+        private bool _introSnapStickReady = true;
+
+        private static void EnsurePlayerCtrlReflection()
+        {
+            if (_playerCtrlLookedUp) return;
+            _playerCtrlLookedUp = true;
+            var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            var pcType = HarmonyLib.AccessTools.TypeByName("Playful.SuperLucky.Gameplay.Player.PlayerController");
+            if (pcType != null)
+            {
+                _playerCtrlInstanceProp = pcType.GetProperty("Instance", flags);
+                _playerCtrlMovementEnabledProp = pcType.GetProperty("MovementEnabled", flags);
+                _playerCtrlHasInputLockProp = pcType.GetProperty("HasInputLock", flags);
+                _playerCtrlUnderExternalControlProp = pcType.GetProperty("UnderExternalControl", flags);
+                _playerCtrlControllerStateProp = pcType.GetProperty("ControllerState", flags);
+            }
+        }
+
         private static void EnsureCameraInvertReflection()
         {
             if (_camInvertLookedUp) return;
@@ -101,6 +145,226 @@ namespace NSLTVR
                 _fcOrbitField = _framingCamType.GetField("IsOrbitInverted", flags);
                 _fcPitchField = _framingCamType.GetField("IsPitchInverted", flags);
             }
+        }
+
+        private bool IsLevelPlayable()
+        {
+            // Check if scene changed and reset latch if so
+            var activeScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+            int currentBuildIndex = activeScene.buildIndex;
+            string currentSceneName = activeScene.name;
+            
+            bool sceneChanged = (currentBuildIndex != _lastSceneBuildIndex || currentSceneName != _lastSceneName);
+            
+            if (sceneChanged)
+            {
+                // Log scene transition
+                Plugin.Log.LogInfo(string.Format("[VR] Scene transition: '{0}' (buildIndex={1}) -> '{2}' (buildIndex={3})",
+                    _lastSceneName ?? "null", _lastSceneBuildIndex, currentSceneName, currentBuildIndex));
+                
+                _lastSceneBuildIndex = currentBuildIndex;
+                _lastSceneName = currentSceneName;
+                _levelPlayable = false;
+                _playableFrameCount = 0;
+                _sceneEntryTime = Time.unscaledTime;
+                // Reset intro yaw offset on scene change
+                _introYawOffset = 0f;
+                _introSnapStickReady = true;
+                
+                // Restore character renderers on scene change
+                RestoreCharacterRenderers();
+            }
+            
+            // If already latched as playable for this scene, return true
+            if (_levelPlayable) return true;
+            
+            // Resolve PlayerController.Instance
+            EnsurePlayerCtrlReflection();
+            if (_playerCtrlInstanceProp == null) return false;
+            
+            object instance = null;
+            try
+            {
+                instance = _playerCtrlInstanceProp.GetValue(null, null);
+            }
+            catch
+            {
+                return false;
+            }
+            
+            if (instance == null) return false;
+            
+            // Check if it's a Behaviour and isActiveAndEnabled (Component.isActiveAndEnabled not available in .NET 3.5)
+            var behaviour = instance as Behaviour;
+            if (behaviour != null && !behaviour.isActiveAndEnabled) return false;
+            
+            // Check MovementEnabled == true
+            if (_playerCtrlMovementEnabledProp != null)
+            {
+                try
+                {
+                    object movementEnabled = _playerCtrlMovementEnabledProp.GetValue(instance, null);
+                    if (movementEnabled == null || !(bool)movementEnabled) return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            
+            // Check HasInputLock == false
+            if (_playerCtrlHasInputLockProp != null)
+            {
+                try
+                {
+                    object hasInputLock = _playerCtrlHasInputLockProp.GetValue(instance, null);
+                    if (hasInputLock != null && (bool)hasInputLock) return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            
+            // Check UnderExternalControl == false
+            if (_playerCtrlUnderExternalControlProp != null)
+            {
+                try
+                {
+                    object underExternalControl = _playerCtrlUnderExternalControlProp.GetValue(instance, null);
+                    if (underExternalControl != null && (bool)underExternalControl) return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            
+            // Check ControllerState != 10 (Flyby)
+            if (_playerCtrlControllerStateProp != null)
+            {
+                try
+                {
+                    object controllerState = _playerCtrlControllerStateProp.GetValue(instance, null);
+                    if (controllerState != null && (int)controllerState == 10) return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            
+            // All checks passed - require stability window before latching
+            _playableFrameCount++;
+            
+            // Determine if this is a hub scene (requires longer stability window)
+            bool isHubScene = currentSceneName != null && currentSceneName.Contains("_Hub_");
+            int requiredFrames = isHubScene ? HUB_PLAYABLE_STABILITY_FRAMES : PLAYABLE_STABILITY_FRAMES;
+            float requiredTime = isHubScene ? HUB_PLAYABLE_STABILITY_TIME : PLAYABLE_STABILITY_TIME;
+            
+            // Check if we've met the stability requirements (BOTH conditions must be true)
+            bool stableEnough = (_playableFrameCount >= requiredFrames) &&
+                                (Time.unscaledTime - _sceneEntryTime >= requiredTime);
+            
+            if (!stableEnough)
+            {
+                // Still in stability window, don't latch yet
+                return false;
+            }
+            
+            // Latch as playable
+            _levelPlayable = true;
+            
+            // Reset intro yaw offset when latching playable (hand off to normal rig logic)
+            _introYawOffset = 0f;
+            _introSnapStickReady = true;
+            
+            // Restore character renderers when level becomes playable
+            RestoreCharacterRenderers();
+            
+            return true;
+        }
+
+        // Hide character renderers during !IsLevelPlayable() on *_Hub_* scenes
+        private void HideCharacterRenderers()
+        {
+            if (_characterRenderersHidden) return;
+            
+            // Find PlayerController.Instance transform
+            EnsurePlayerCtrlReflection();
+            if (_playerCtrlInstanceProp == null) return;
+            
+            object instance = null;
+            try
+            {
+                instance = _playerCtrlInstanceProp.GetValue(null, null);
+            }
+            catch
+            {
+                return;
+            }
+            
+            if (instance == null) return;
+            
+            Transform playerTransform = null;
+            if (instance is Component)
+            {
+                playerTransform = ((Component)instance).transform;
+            }
+            
+            // Fallback to GetLuckyTransform() if PlayerController not available
+            if (playerTransform == null)
+            {
+                playerTransform = GetLuckyTransform();
+            }
+            
+            if (playerTransform == null) return;
+            
+            // Find all Renderers under the player transform, excluding UI/VR rig objects
+            var renderers = playerTransform.GetComponentsInChildren<Renderer>(true);
+            _hiddenCharacterRenderers.Clear();
+            
+            foreach (var r in renderers)
+            {
+                if (r == null) continue;
+                
+                // Skip UI elements and VR rig objects
+                string path = PathOf(r.transform);
+                if (path.IndexOf("NSLTVR_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    path.IndexOf("Canvas", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    path.IndexOf("UI", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    continue;
+                }
+                
+                // Cache original enabled state and disable
+                _hiddenCharacterRenderers[r] = r.enabled;
+                r.enabled = false;
+            }
+            
+            if (_hiddenCharacterRenderers.Count > 0)
+            {
+                _characterRenderersHidden = true;
+                Plugin.Log.LogInfo(string.Format("[VR] Hidden {0} character renderers during !IsLevelPlayable() in hub scene", _hiddenCharacterRenderers.Count));
+            }
+        }
+
+        // Restore character renderers when level becomes playable or on scene change
+        private void RestoreCharacterRenderers()
+        {
+            if (!_characterRenderersHidden) return;
+            
+            foreach (var kvp in _hiddenCharacterRenderers)
+            {
+                if (kvp.Key != null)
+                {
+                    kvp.Key.enabled = kvp.Value;
+                }
+            }
+            
+            _hiddenCharacterRenderers.Clear();
+            _characterRenderersHidden = false;
+            Plugin.Log.LogInfo("[VR] Restored character renderers");
         }
 
         private static bool ReadCameraInvertFlag(System.Reflection.FieldInfo psField, System.Reflection.FieldInfo fcField)
@@ -708,113 +972,166 @@ namespace NSLTVR
             {
                 Vector3 gamePos = _game3d.transform.position;
                 float targetYaw = _game3d.transform.eulerAngles.y;
-                Transform lucky = GetLuckyTransform();
 
-                // Both stick clicks recenter VR view (handled in VRInputManager.Update)
-                // Keyboard Recenter key is handled in Update() to avoid duplication
-
-                if (!_rigYawInit || !_hasLastTargetYaw)
+                // Check if CameraIntro is enabled (controls camera positioning/intro-flyby behavior)
+                // Character renderer hiding remains active regardless of this setting
+                bool cameraIntroEnabled = (Plugin.CameraIntro.Value == CameraIntroMode.Enabled);
+                if (!cameraIntroEnabled)
                 {
-                    _rigYaw = targetYaw;
-                    _lastTargetYaw = targetYaw;
-                    _rigYawInit = true;
-                    _hasLastTargetYaw = true;
+                    _introYawOffset = 0f;
+                    _introSnapStickReady = true;
+                }
+
+                bool playable = !cameraIntroEnabled || IsLevelPlayable();
+
+                if (!playable)
+                {
+                    // During non-playable scenes (dialogue, cutscenes, flybys), lock camera position to game position
+                    // but allow snap-turn input to rotate the VR rig independently via _introYawOffset
+                    _root.transform.position = gamePos;
+                    
+                    // Apply snap-turn input to _introYawOffset during intro/flyby
+                    float stickX = VRControllers.Right.Stick.x;
+                    if (Mathf.Abs(stickX) < 0.05f && InControl.InputManager.ActiveDevice != null && !(InControl.InputManager.ActiveDevice is VRControllerDevice))
+                        stickX = InControl.InputManager.ActiveDevice.RightStickX.Value;
+                    
+                    if (IsGameCameraXInverted()) stickX = -stickX;
+                    
+                    if (Mathf.Abs(stickX) > 0.55f)
+                    {
+                        if (_introSnapStickReady)
+                        {
+                            float manualStep = Mathf.Clamp(Plugin.SnapAngle.Value, 1f, 180f);
+                            _introYawOffset = Mathf.Repeat(_introYawOffset - Mathf.Sign(stickX) * manualStep, 360f);
+                            _introSnapStickReady = false;
+                        }
+                    }
+                    else if (Mathf.Abs(stickX) < 0.25f)
+                    {
+                        _introSnapStickReady = true;
+                    }
+                    
+                    // Set rotation using game yaw + intro offset (do NOT seed _rigYaw, _lastTargetYaw, etc.)
+                    _root.transform.rotation = Quaternion.Euler(0f, targetYaw + _introYawOffset, 0f);
+                    
+                    // Skip Lucky sphere/zoom override and skip seeding zoom/pitch cache
+                    // (these will be initialized when level becomes playable)
+                    
+                    // Transition diagnostic: log position changes > 2 units during non-playable state
+                    string sceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                    
                 }
                 else
                 {
-                    float gameYawStep = Mathf.DeltaAngle(_lastTargetYaw, targetYaw);
-                    _lastTargetYaw = targetYaw;
+                    // Level is playable - run normal VR camera positioning logic
+                    Transform lucky = GetLuckyTransform();
 
-                    switch (Plugin.YawMode.Value)
+                    // Both stick clicks recenter VR view (handled in VRInputManager.Update)
+                    // Keyboard Recenter key is handled in Update() to avoid duplication
+
+                    if (!_rigYawInit || !_hasLastTargetYaw)
                     {
-                        case YawFollowMode.Snap:
-                            // Manual right-stick snap ONLY (never automatically moves the camera)
-                            float stickX = VRControllers.Right.Stick.x;
-                            if (Mathf.Abs(stickX) < 0.05f && InControl.InputManager.ActiveDevice != null && !(InControl.InputManager.ActiveDevice is VRControllerDevice))
-                                stickX = InControl.InputManager.ActiveDevice.RightStickX.Value;
-
-                            if (IsGameCameraXInverted()) stickX = -stickX;
-
-                            if (Mathf.Abs(stickX) > 0.55f)
-                            {
-                                if (_snapStickReady)
-                                {
-                                    float manualStep = Mathf.Clamp(Plugin.SnapAngle.Value, 1f, 180f);
-                                    _rigYaw = Mathf.Repeat(_rigYaw - Mathf.Sign(stickX) * manualStep, 360f);
-                                    _snapStickReady = false;
-                                }
-                            }
-                            else if (Mathf.Abs(stickX) < 0.25f)
-                            {
-                                _snapStickReady = true;
-                            }
-                            break;
-
-                        case YawFollowMode.Fixed:
-                            // Automatic level snap ONLY (player cannot manually rotate the camera)
-                            _manualSnapOffset += gameYawStep;
-                            float autoStep = Mathf.Max(5f, Plugin.SnapAngle.Value);
-                            if (Mathf.Abs(_manualSnapOffset) >= autoStep)
-                            {
-                                float snapDelta = autoStep * Mathf.Round(_manualSnapOffset / autoStep);
-                                _rigYaw = Mathf.Repeat(_rigYaw + snapDelta, 360f);
-                                _manualSnapOffset -= snapDelta;
-                            }
-                            break;
-
-                        case YawFollowMode.Smooth:
-                        default:
-                            _manualSnapOffset = 0f;
-                            float sharp = Plugin.YawSharpness.Value;
-                            if (sharp <= 0f)
-                                _rigYaw = targetYaw;
-                            else
-                                _rigYaw = Mathf.LerpAngle(_rigYaw, targetYaw, 1f - Mathf.Exp(-sharp * Time.unscaledDeltaTime));
-                            break;
+                        _rigYaw = targetYaw;
+                        _lastTargetYaw = targetYaw;
+                        _rigYawInit = true;
+                        _hasLastTargetYaw = true;
                     }
-                }
-
-                CurrentRigYaw = _rigYaw;
-                CurrentGameYaw = targetYaw;
-
-                float yawDiff = Mathf.DeltaAngle(targetYaw, _rigYaw);
-				Vector3 finalRigPos = gamePos;
-
-                if (lucky != null)
-                {
-                    Vector3 pivot3D = new Vector3(lucky.position.x, lucky.position.y + 1.0f, lucky.position.z);
-                    Vector3 offset3D = gamePos - pivot3D;
-                    float rawDist = offset3D.magnitude;
-
-                    if (rawDist > 0.25f)
+                    else
                     {
-                        // Seed zoom distance and initial pitch angle once per scene
-                        int sceneHash = UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex;
-                        if (_cachedZoomCamId != sceneHash)
+                        float gameYawStep = Mathf.DeltaAngle(_lastTargetYaw, targetYaw);
+                        _lastTargetYaw = targetYaw;
+
+                        switch (Plugin.YawMode.Value)
                         {
-                            _cachedZoomCamId = sceneHash;
-                            CurrentZoomDistance = Mathf.Clamp(Plugin.ZoomDefaultDistance.Value, Plugin.ZoomMinDistance.Value, Plugin.ZoomMaxDistance.Value);
-                            float horizDist = new Vector2(offset3D.x, offset3D.z).magnitude;
-                            CurrentPitchAngle = Mathf.Clamp(Mathf.Atan2(offset3D.y, Mathf.Max(0.1f, horizDist)) * Mathf.Rad2Deg, -15f, 75f);
+                            case YawFollowMode.Snap:
+                                // Manual right-stick snap ONLY (never automatically moves the camera)
+                                float stickX = VRControllers.Right.Stick.x;
+                                if (Mathf.Abs(stickX) < 0.05f && InControl.InputManager.ActiveDevice != null && !(InControl.InputManager.ActiveDevice is VRControllerDevice))
+                                    stickX = InControl.InputManager.ActiveDevice.RightStickX.Value;
+
+                                if (IsGameCameraXInverted()) stickX = -stickX;
+
+                                if (Mathf.Abs(stickX) > 0.55f)
+                                {
+                                    if (_snapStickReady)
+                                    {
+                                        float manualStep = Mathf.Clamp(Plugin.SnapAngle.Value, 1f, 180f);
+                                        _rigYaw = Mathf.Repeat(_rigYaw - Mathf.Sign(stickX) * manualStep, 360f);
+                                        _snapStickReady = false;
+                                    }
+                                }
+                                else if (Mathf.Abs(stickX) < 0.25f)
+                                {
+                                    _snapStickReady = true;
+                                }
+                                break;
+
+                            case YawFollowMode.Fixed:
+                                // Automatic level snap ONLY (player cannot manually rotate the camera)
+                                _manualSnapOffset += gameYawStep;
+                                float autoStep = Mathf.Max(5f, Plugin.SnapAngle.Value);
+                                if (Mathf.Abs(_manualSnapOffset) >= autoStep)
+                                {
+                                    float snapDelta = autoStep * Mathf.Round(_manualSnapOffset / autoStep);
+                                    _rigYaw = Mathf.Repeat(_rigYaw + snapDelta, 360f);
+                                    _manualSnapOffset -= snapDelta;
+                                }
+                                break;
+
+                            case YawFollowMode.Smooth:
+                            default:
+                                _manualSnapOffset = 0f;
+                                float sharp = Plugin.YawSharpness.Value;
+                                if (sharp <= 0f)
+                                    _rigYaw = targetYaw;
+                                else
+                                    _rigYaw = Mathf.LerpAngle(_rigYaw, targetYaw, 1f - Mathf.Exp(-sharp * Time.unscaledDeltaTime));
+                                break;
                         }
-
-                        // Compute horizontal forward direction from _rigYaw (which already handles Smooth, Snap, and Fixed modes)
-                        Vector3 backDir = Quaternion.Euler(0f, _rigYaw, 0f) * Vector3.back;
-                        float pitchRad = CurrentPitchAngle * Mathf.Deg2Rad;
-                        Vector3 sphereDir = backDir * Mathf.Cos(pitchRad) + Vector3.up * Mathf.Sin(pitchRad);
-
-                        finalRigPos = pivot3D + sphereDir * CurrentZoomDistance;
                     }
+
+                    CurrentRigYaw = _rigYaw;
+                    CurrentGameYaw = targetYaw;
+
+                    float yawDiff = Mathf.DeltaAngle(targetYaw, _rigYaw);
+                    Vector3 finalRigPos = gamePos;
+
+                    if (lucky != null)
+                    {
+                        Vector3 pivot3D = new Vector3(lucky.position.x, lucky.position.y + 1.0f, lucky.position.z);
+                        Vector3 offset3D = gamePos - pivot3D;
+                        float rawDist = offset3D.magnitude;
+
+                        if (rawDist > 0.25f)
+                        {
+                            // Seed zoom distance and initial pitch angle once per scene
+                            int sceneHash = UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex;
+                            if (_cachedZoomCamId != sceneHash)
+                            {
+                                _cachedZoomCamId = sceneHash;
+                                CurrentZoomDistance = Mathf.Clamp(Plugin.ZoomDefaultDistance.Value, Plugin.ZoomMinDistance.Value, Plugin.ZoomMaxDistance.Value);
+                                float horizDist = new Vector2(offset3D.x, offset3D.z).magnitude;
+                                CurrentPitchAngle = Mathf.Clamp(Mathf.Atan2(offset3D.y, Mathf.Max(0.1f, horizDist)) * Mathf.Rad2Deg, -15f, 75f);
+                            }
+
+                            // Compute horizontal forward direction from _rigYaw (which already handles Smooth, Snap, and Fixed modes)
+                            Vector3 backDir = Quaternion.Euler(0f, _rigYaw, 0f) * Vector3.back;
+                            float pitchRad = CurrentPitchAngle * Mathf.Deg2Rad;
+                            Vector3 sphereDir = backDir * Mathf.Cos(pitchRad) + Vector3.up * Mathf.Sin(pitchRad);
+
+                            finalRigPos = pivot3D + sphereDir * CurrentZoomDistance;
+                        }
+                    }
+                    // Apply CameraForwardOffset to push VR rig closer to Lucky along game camera's forward direction
+                    if (_game3d != null)
+                    {
+                        Vector3 forwardDir = _game3d.transform.forward;
+                        finalRigPos += forwardDir * Plugin.CameraForwardOffset.Value;
+                    }
+                    
+                    _root.transform.position = finalRigPos;
+                    _root.transform.rotation = Quaternion.Euler(0f, _rigYaw, 0f);
                 }
-                // Apply CameraForwardOffset to push VR rig closer to Lucky along game camera's forward direction
-                if (_game3d != null)
-                {
-                    Vector3 forwardDir = _game3d.transform.forward;
-                    finalRigPos += forwardDir * Plugin.CameraForwardOffset.Value;
-                }
-                
-                _root.transform.position = finalRigPos;
-                _root.transform.rotation = Quaternion.Euler(0f, _rigYaw, 0f);
             }
 
             HideGrabPassEffects(true);
@@ -1189,6 +1506,21 @@ namespace NSLTVR
 
         private void RenderEyes(Vector3 headPos, Quaternion headRot)
         {
+            // Check if we're in a non-playable hub scene and hide character renderers instead of blackout
+            bool playable = IsLevelPlayable();
+            string sceneName = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            bool hubNonPlayable = !playable && sceneName != null && sceneName.Contains("_Hub_");
+            
+            // Hide character renderers during !IsLevelPlayable() on *_Hub_* scenes
+            if (hubNonPlayable)
+            {
+                HideCharacterRenderers();
+            }
+            else if (_characterRenderersHidden)
+            {
+                RestoreCharacterRenderers();
+            }
+            
             PlacePanel(headPos, headRot);
             if (_hands != null) _hands.Update(_render, _root.transform.TransformPoint(headPos));
             // The game's shaders have a VR path (from the original Lucky's Tale VR): with _VRCamPos.w = 1 they use
@@ -1299,6 +1631,7 @@ namespace NSLTVR
                     c.clearFlags = CameraClearFlags.SolidColor;
                     c.backgroundColor = i == 0 ? Color.magenta : Color.cyan;
                 }
+                
                 c.projectionMatrix = Projection(_tan[i], c.nearClipPlane, c.farClipPlane);
                 c.Render();
                 if (_depthLogs < 4 && _game3d != null && _game3d.name == "Flat Screen Camera")
@@ -1814,7 +2147,26 @@ namespace NSLTVR
             if (s_instance._alphaOne != null) { UnityEngine.Object.Destroy(s_instance._alphaOne); s_instance._alphaOne = null; }
         }
 
-        private void Awake() { s_instance = this; }
+        private void Awake()
+        {
+            s_instance = this;
+            
+            // Subscribe to scene loaded event to reset playability latch
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+        
+        private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            // Reset playability latch on any scene load (including hub re-entry)
+            _levelPlayable = false;
+            _playableFrameCount = 0;
+            _sceneEntryTime = Time.unscaledTime;
+            // Restore character renderers on scene change
+            RestoreCharacterRenderers();
+            
+            Plugin.Log.LogInfo(string.Format("[VR] Scene loaded event: '{0}' (buildIndex={1}), mode={2}, reset playability latch",
+                scene.name, scene.buildIndex, mode));
+        }
 
         // Written straight to disk (BepInEx's log is buffered and lost if the process hangs and gets killed).
         internal static void QuitTrace(string msg)
@@ -1830,6 +2182,9 @@ namespace NSLTVR
         // By now no frames have been queued for a while, so the render thread is no longer inside OpenVR.
         private void OnDestroy()
         {
+            // Restore character renderers on cleanup
+            RestoreCharacterRenderers();
+            
             QuitTrace("OwnVR.OnDestroy, render thread phase=" + s_phase);
         }
 

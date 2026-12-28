@@ -46,6 +46,7 @@ namespace NSLTVR
         private UIButton _antiAliasingButton;
         private UIButton _transitionOverlayButton;
         private UIButton _statusHudButton;
+        private UIButton _cameraIntroButton;
         private TextMeshPro _worldScaleLabel;
         private TextMeshPro _cameraModeLabel;
         private TextMeshPro _snapAngleLabel;
@@ -54,6 +55,7 @@ namespace NSLTVR
         private TextMeshPro _antiAliasingLabel;
         private TextMeshPro _transitionOverlayLabel;
         private TextMeshPro _statusHudLabel;
+        private TextMeshPro _cameraIntroLabel;
         
         // World Scale preset values for interactive selector
         private static readonly float[] worldScalePresets = { 1f, 3f, 5f, 8f, 10f, 12f, 15f, 20f, 25f };
@@ -87,6 +89,10 @@ namespace NSLTVR
         // Status HUD preset values for interactive selector
         private static readonly StatusHudMode[] statusHudPresets = { StatusHudMode.Enabled, StatusHudMode.Disabled };
         private int _currentStatusHudPresetIndex = 0; // Default to Enabled (index 0)
+
+        // Camera Intro preset values for interactive selector
+        private static readonly CameraIntroMode[] cameraIntroPresets = { CameraIntroMode.Enabled, CameraIntroMode.Disabled };
+        private int _currentCameraIntroPresetIndex = 0; // Default to Enabled (index 0)
 
         // Original pause menu buttons to restore when closing sub-menu
         internal List<UIButton> _originalPauseMenuButtons = new List<UIButton>();
@@ -946,6 +952,10 @@ namespace NSLTVR
             // Create Status HUD button using helper method
             CreateVRSubmenuButton("VRStatusHudButton", CycleStatusHud, FormatStatusHudLabel(Plugin.StatusHud.Value),
                 ref _statusHudButton, ref _statusHudLabel, listObjects, listVisualRoot.transform);
+
+            // Create Camera Intro button using helper method
+            CreateVRSubmenuButton("VRCameraIntroButton", CycleCameraIntro, FormatCameraIntroLabel(Plugin.CameraIntro.Value),
+                ref _cameraIntroButton, ref _cameraIntroLabel, listObjects, listVisualRoot.transform);
 
             // Create Transition Overlay button using helper method
             CreateVRSubmenuButton("VRTransitionOverlayButton", CycleTransitionOverlay, FormatTransitionOverlayLabel(Plugin.TransitionOverlay.Value),
@@ -2244,6 +2254,84 @@ namespace NSLTVR
         }
 
         /// <summary>
+        /// Cycles the Camera Intro setting through its preset values.
+        /// </summary>
+        internal void CycleCameraIntro()
+        {
+            // Find current preset index or default to nearest
+            CameraIntroMode current = Plugin.CameraIntro.Value;
+            int closestIndex = 0;
+            for (int i = 0; i < cameraIntroPresets.Length; i++)
+            {
+                if (cameraIntroPresets[i] == current)
+                {
+                    closestIndex = i;
+                    break;
+                }
+            }
+            
+            // Move to next preset (wrap around)
+            _currentCameraIntroPresetIndex = (closestIndex + 1) % cameraIntroPresets.Length;
+            CameraIntroMode newValue = cameraIntroPresets[_currentCameraIntroPresetIndex];
+            
+            Plugin.CameraIntro.Value = newValue;
+            
+            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
+            string newLabel = FormatCameraIntroLabel(newValue);
+            
+            // Update VRButtonLabelKeeper target
+            if (_cameraIntroButton != null)
+            {
+                var keeper = _cameraIntroButton.GetComponent<VRButtonLabelKeeper>();
+                if (keeper != null)
+                {
+                    keeper.TargetLabel = newLabel;
+                }
+                
+                // Also update the TextMeshPro component directly for immediate visual feedback
+                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (buttonLabelField != null)
+                {
+                    TextMeshPro label = buttonLabelField.GetValue(_cameraIntroButton) as TextMeshPro;
+                    if (label != null)
+                    {
+                        label.text = newLabel;
+                        label.ForceMeshUpdate();
+                    }
+                }
+                
+                // Also check for any Text components in children
+                var textComponents = _cameraIntroButton.GetComponentsInChildren<Text>(true);
+                foreach (var txt in textComponents)
+                {
+                    if (txt != null && txt.text.Contains("Camera Intro"))
+                    {
+                        txt.text = newLabel;
+                    }
+                }
+            }
+            
+            OnVRSettingChanged("Camera Intro", newValue.ToString());
+        }
+
+        /// <summary>
+        /// Formats the Camera Intro label for display on the button.
+        /// Example: "Camera Intro: Enabled", "Camera Intro: Disabled"
+        /// </summary>
+        private string FormatCameraIntroLabel(CameraIntroMode mode)
+        {
+            switch (mode)
+            {
+                case CameraIntroMode.Enabled:
+                    return "Camera Intro: Enabled";
+                case CameraIntroMode.Disabled:
+                    return "Camera Intro: Disabled";
+                default:
+                    return "Camera Intro: Enabled";
+            }
+        }
+
+        /// <summary>
         /// Updates the World Scale button label with current value and visual bar.
         /// </summary>
         private void UpdateWorldScaleLabel()
@@ -2343,7 +2431,14 @@ namespace NSLTVR
                             PlayButtonClickSound(_statusHudButton);
                         }
                         break;
-                    case 7: // Transition Overlay
+                    case 7: // Camera Intro
+                        if (_cameraIntroButton != null)
+                        {
+                            CycleCameraIntro();
+                            PlayButtonClickSound(_cameraIntroButton);
+                        }
+                        break;
+                    case 8: // Transition Overlay
                         if (_transitionOverlayButton != null)
                         {
                             CycleTransitionOverlay();
@@ -2600,6 +2695,7 @@ namespace NSLTVR
                                 currentText.IndexOf("Anti-Aliasing", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Transition Overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Status HUD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                currentText.IndexOf("Camera Intro", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 currentText.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 // Only assign if text is actually different to prevent mesh rebuilds/jitter
@@ -2900,6 +2996,14 @@ namespace NSLTVR
                 if (__instance.gameObject.name == "VRStatusHudButton")
                 {
                     manager.CycleStatusHud();
+                    VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
+                    return false; // Block native UIButton.OnClick() to prevent double-cycling
+                }
+                
+                // Check if this is the Camera Intro button - handle it specially before generic blocking
+                if (__instance.gameObject.name == "VRCameraIntroButton")
+                {
+                    manager.CycleCameraIntro();
                     VRPauseMenuManager.PlayUISound(VRPauseMenuManager._clickSfxEvent, null);
                     return false; // Block native UIButton.OnClick() to prevent double-cycling
                 }

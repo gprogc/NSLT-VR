@@ -17,6 +17,7 @@ namespace NSLTVR
     public enum ControlsGuideMode { TitleScreenAndPause, TitleScreen, Always, Never }
     public enum TransitionOverlayMode { None, Transparent, Opaque }
     public enum StatusHudMode { Enabled, Disabled }
+    public enum CameraIntroMode { Enabled, Disabled }
 
     [BepInPlugin(Guid, "NSLT-VR", Version)]
     public class Plugin : BaseUnityPlugin
@@ -44,6 +45,7 @@ namespace NSLTVR
         internal static ConfigEntry<string> EyeAntiAliasing;
         internal static ConfigEntry<float> YawSharpness;
         internal static ConfigEntry<float> PositionSharpness;
+        internal static ConfigEntry<CameraIntroMode> CameraIntro;
         // Zoom
         internal static ConfigEntry<float> ZoomSpeed;
         internal static ConfigEntry<float> ZoomMinDistance;
@@ -112,6 +114,8 @@ namespace NSLTVR
             EyeAntiAliasing = Config.Bind("Camera", "EyeAntiAliasing", "Off", new ConfigDescription("Post-process anti-aliasing mode on VR eye cameras", new AcceptableValueList<string>("Off", "FXAA1PresetA", "FXAA1PresetB", "FXAA2", "FXAA3Console", "NFAA", "SSAA", "DLAA")));
             YawSharpness = Config.Bind("Camera", "YawSharpness", 6f, "How quickly Smooth yaw catches up (higher = snappier, 0 = instant).");
             PositionSharpness = Config.Bind("Camera", "PositionSharpness", 12f, "How quickly the viewpoint catches up to the game camera (higher = tighter, 0 = instant). Smooths out camera shake.");
+            CameraIntro = Config.Bind("Camera", "CameraIntro", CameraIntroMode.Disabled,
+                "Enabled = wait for level playability before applying VR camera positioning/framing, allowing level intro flybys to play normally. Disabled = use the legacy direct camera follow from OwnVR_old.cs (immediate positioning, may skip intro sequences).");
 
             ZoomSpeed = Config.Bind("Camera", "ZoomSpeed", 20f, "Speed of zoom when holding L3 and moving right stick up/down.");
             ZoomMinDistance = Config.Bind("Camera", "ZoomMinDistance", 2f, "Minimum zoom distance (closest to character).");
@@ -173,7 +177,11 @@ namespace NSLTVR
 
             try
             {
-                new Harmony(Guid).PatchAll(typeof(Plugin).Assembly);
+                Harmony harmony = new Harmony(Guid);
+                harmony.PatchAll(typeof(Plugin).Assembly);
+                
+                // Install IntroTimeline skipper patch manually (no [HarmonyPatch] attributes on game types)
+                IntroTimelineSkipper.Install(harmony);
             }
             catch (Exception e)
             {

@@ -319,16 +319,17 @@ namespace NSLTVR
             AddControl(InputControlType.Back, "Back");
         }
 
-		public override void Update(ulong tick, float dt)
+  public override void Update(ulong tick, float dt)
         {
             VRControllers.Poll();
             VRControllers.Hand l = VRControllers.Left;
             VRControllers.Hand r = VRControllers.Right;
 
             // 1. Left-stick movement: rotate to match VR camera angle during gameplay,
-            //    but keep unrotated when paused (Time.timeScale == 0) so menu navigation stays aligned.
+            //    but keep unrotated when paused (Time.timeScale == 0) or in costume selection screen so menu navigation stays aligned.
             Vector2 moveStick = l.Stick;
-            if (Time.timeScale > 0.001f && Plugin.YawMode.Value != YawFollowMode.Smooth && moveStick.sqrMagnitude > 0.0001f)
+            bool isCostumeActive = IsCostumeSelectionActive();
+            if (Time.timeScale > 0.001f && Plugin.YawMode.Value != YawFollowMode.Smooth && moveStick.sqrMagnitude > 0.0001f && !isCostumeActive)
             {
                 float yawOffsetDeg = Mathf.DeltaAngle(OwnVR.CurrentGameYaw, OwnVR.CurrentRigYaw);
                 float rad = -yawOffsetDeg * Mathf.Deg2Rad;
@@ -339,6 +340,7 @@ namespace NSLTVR
                     moveStick.x * sin + moveStick.y * cos
                 );
             }
+
             Stick(InputControlType.LeftStickLeft, InputControlType.LeftStickRight, InputControlType.LeftStickUp, InputControlType.LeftStickDown, moveStick, tick, dt);
 
             // 2. Right-stick handling:
@@ -408,6 +410,47 @@ namespace NSLTVR
             float y = InputManager.InvertYAxis ? -v.y : v.y;
             UpdateWithValue(up, Mathf.Max(0f, y), tick, dt);
             UpdateWithValue(down, Mathf.Max(0f, -y), tick, dt);
+        }
+
+        // Cached helper to detect if costume selection screen is active (no per-frame allocations)
+        // Uses TTL caching with Time.unscaledTime to avoid expensive FindObjectsOfType calls every frame.
+        private static bool _costumeSelectionActive;
+        private static float _costumeSelectionCheckTime = -1f;
+        private const float CostumeSelectionCacheTTL = 0.25f;
+
+        private static bool IsCostumeSelectionActive()
+        {
+            // Return cached value if still within TTL
+            if (Time.unscaledTime - _costumeSelectionCheckTime < CostumeSelectionCacheTTL)
+                return _costumeSelectionActive;
+
+            _costumeSelectionCheckTime = Time.unscaledTime;
+            _costumeSelectionActive = false;
+
+            try
+            {
+                // Check for UIScreenCostumeCamera or PaperDollCamera in the scene
+                // (CostumeCamera is not used in this game per log analysis)
+                var cameras = UnityEngine.Object.FindObjectsOfType<Camera>();
+                foreach (var cam in cameras)
+                {
+                    if (cam != null && cam.gameObject != null && cam.enabled && cam.gameObject.activeInHierarchy)
+                    {
+                        string name = cam.gameObject.name;
+                        if (name == "UIScreenCostumeCamera" || name == "PaperDollCamera")
+                        {
+                            _costumeSelectionActive = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Silently fail if detection doesn't work
+            }
+
+            return _costumeSelectionActive;
         }
 
         protected override void Vibrate(float leftMotor, float rightMotor)
