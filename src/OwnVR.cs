@@ -532,10 +532,10 @@ namespace NSLTVR
             {
                 try
                 {
-                    if (s_overlay != 0 && OpenVR.Overlay != null)
+                    if (s_overlay != 0 && OpenVR.Overlay != null && s_uiTexPtr != IntPtr.Zero)
                     {
                         // Match Unity's active color space to prevent color artifacts
-                        var ot = new Texture_t { handle = s_uiTexPtr, eType = ETextureType.DirectX, eColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear ? EColorSpace.Linear : EColorSpace.Gamma };
+                        var ot = new Texture_t { handle = s_uiTexPtr, eType = ETextureType.DirectX, eColorSpace = EColorSpace.Auto };
                         OpenVR.Overlay.SetOverlayTexture(s_overlay, ref ot);
                     }
                 }
@@ -1151,11 +1151,19 @@ namespace NSLTVR
         {
             try
             {
+                if (OpenVR.Overlay == null)
+                {
+                    Plugin.Log.LogWarning("OWNVR loading overlay: OpenVR.Overlay is null");
+                    s_overlay = 0;
+                    return;
+                }
+                
                 var e = OpenVR.Overlay.CreateOverlay("nsltvr.loading", "NSLT-VR loading screen", ref s_overlay);
                 if (e != EVROverlayError.None) { Plugin.Log.LogWarning("OWNVR loading overlay: " + e); s_overlay = 0; return; }
                 OpenVR.Overlay.SetOverlayWidthInMeters(s_overlay, Mathf.Max(0.1f, Plugin.UiWidth.Value) * Mathf.Clamp(Plugin.TitleScreenScale.Value, 0.5f, 4f));
                 var b = new VRTextureBounds_t { uMin = 0f, uMax = 1f, vMin = 1f, vMax = 0f };   // Unity textures are bottom-up
                 OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
+                OpenVR.Overlay.SetOverlayAlpha(s_overlay, 1f);
                 s_uiTexPtr = _uiTex.GetNativeTexturePtr();
                 if (IsWine)
                 {
@@ -1191,41 +1199,75 @@ namespace NSLTVR
             {
                 _loadingScreenGraphicCache.Remove(key);
             }
-
+            
             // Process UiLoadingScreen
             var ls = Playful.SuperLucky.Ui.UiLoadingScreen.Instance;
             if (ls != null)
             {
                 var graphics = ls.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
+                
                 foreach (var g in graphics)
                 {
-                    // Cache initial enabled state for ALL graphics
-                    if (!_loadingScreenGraphicCache.ContainsKey(g))
-                        _loadingScreenGraphicCache[g] = g.enabled;
-
-                    bool initialEnabled = _loadingScreenGraphicCache[g];
-                    
                     // Determine if this graphic is text
                     bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
+                    
+                    // Only cache enabled state for text graphics to avoid clobbering active text
+                    // For non-text graphics, we'll handle them based on mode without caching
+                    if (isText && !_loadingScreenGraphicCache.ContainsKey(g))
+                    {
+                        _loadingScreenGraphicCache[g] = g.enabled;
+                    }
 
                     if (mode == TransitionOverlayMode.None)
                     {
+                        // None mode: hide all graphics
                         g.enabled = false;
                         g.canvasRenderer.SetAlpha(0f);
                     }
                     else if (mode == TransitionOverlayMode.Transparent)
                     {
-                        g.enabled = isText ? initialEnabled : false;
-                        g.canvasRenderer.SetAlpha(isText ? 1f : 0f);
+                        // Transparent mode: keep text visible, hide non-text backing graphics
+                        if (isText)
+                        {
+                            // For text, use cached enabled state if available, otherwise enable
+                            bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                            g.enabled = cachedEnabled;
+                            g.canvasRenderer.SetAlpha(1f);
+                        }
+                        else
+                        {
+                            // Non-text: hide completely
+                            g.enabled = false;
+                            g.canvasRenderer.SetAlpha(0f);
+                        }
                     }
                     else // Opaque
                     {
-                        // Only set alpha if it's not already 1 to avoid clobbering unexpectedly
-                        if (g.canvasRenderer.GetAlpha() != 1f)
+                        // Opaque mode: keep text visible, keep non-text graphics visible UNLESS they are black rectangle candidates
+                        if (isText)
                         {
+                            // For text, use cached enabled state if available
+                            bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                            g.enabled = cachedEnabled;
                             g.canvasRenderer.SetAlpha(1f);
                         }
-                        g.enabled = initialEnabled;
+                        else
+                        {
+                            // Check if this is a black rectangle candidate (full-screen/backdrop quad with near-black color)
+                            if (IsBlackRectangleCandidate(g))
+                            {
+                                // Hide only the black rectangle candidate
+                                g.enabled = false;
+                                g.canvasRenderer.SetAlpha(0f);
+                            }
+                            else
+                            {
+                                // Keep normal card/icon graphics visible with their original alpha
+                                bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                                g.enabled = cachedEnabled;
+                                // Don't modify alpha - let it stay at whatever the game set it to
+                            }
+                        }
                     }
                 }
             }
@@ -1249,20 +1291,40 @@ namespace NSLTVR
                 var overlayGraphics = _overlayCanvas.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
                 foreach (var g in overlayGraphics)
                 {
-                    // Cache initial enabled state for ALL graphics
-                    if (!_loadingScreenGraphicCache.ContainsKey(g))
+                    bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
+                    
+                    // Only cache enabled state for text graphics
+                    if (isText && !_loadingScreenGraphicCache.ContainsKey(g))
+                    {
                         _loadingScreenGraphicCache[g] = g.enabled;
-
-                    bool initialEnabled = _loadingScreenGraphicCache[g];
+                    }
 
                     if (mode == TransitionOverlayMode.Opaque)
                     {
-                        // Only set alpha if it's not already 1 to avoid clobbering unexpectedly
-                        if (g.canvasRenderer.GetAlpha() != 1f)
+                        // Opaque mode: keep text visible, keep non-text graphics visible UNLESS they are black rectangle candidates
+                        if (isText)
                         {
+                            bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                            g.enabled = cachedEnabled;
                             g.canvasRenderer.SetAlpha(1f);
                         }
-                        g.enabled = initialEnabled;
+                        else
+                        {
+                            // Check if this is a black rectangle candidate
+                            if (IsBlackRectangleCandidate(g))
+                            {
+                                // Hide only the black rectangle candidate
+                                g.enabled = false;
+                                g.canvasRenderer.SetAlpha(0f);
+                            }
+                            else
+                            {
+                                // Keep normal graphics visible with their original alpha
+                                bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                                g.enabled = cachedEnabled;
+                                // Don't modify alpha
+                            }
+                        }
                     }
                     else if (mode == TransitionOverlayMode.Transparent)
                     {
@@ -1279,12 +1341,66 @@ namespace NSLTVR
             }
         }
 
+        // Detect if a graphic is a "black rectangle candidate" - full-screen/backdrop quad with near-black color and high alpha
+        private static bool IsBlackRectangleCandidate(UnityEngine.UI.Graphic g)
+        {
+            if (g == null) return false;
+            
+            // Only check Image components (Text is handled separately)
+            if (!(g is UnityEngine.UI.Image)) return false;
+            
+            var img = (UnityEngine.UI.Image)g;
+            
+            // Safely access color (guard against null/destroyed objects)
+            Color c;
+            try { c = img.color; }
+            catch { return false; }
+            
+            // Check if color is near-black with high alpha
+            bool isNearBlack = c.r < 0.1f && c.g < 0.1f && c.b < 0.1f;
+            bool hasHighAlpha = c.a > 0.8f;
+            
+            if (!isNearBlack || !hasHighAlpha) return false;
+            
+            // Safely access RectTransform (guard against null/destroyed objects)
+            RectTransform rt;
+            try { rt = g.rectTransform; }
+            catch { return false; }
+            
+            if (rt == null) return false;
+            
+            Rect rect;
+            try { rect = rt.rect; }
+            catch { return false; }
+            
+            float width = rect.width;
+            float height = rect.height;
+            
+            // Consider it a black rectangle if it's reasonably large (likely a backdrop)
+            // Threshold: at least 200x200 pixels (adjustable based on testing)
+            bool isLargeQuad = width >= 200f && height >= 200f;
+            
+            // Alternative: check if name/path suggests it's a screen/backdrop
+            // Only match if paired with near-black high-alpha traits (already checked above)
+            string path;
+            try { path = PathOf(g.transform); }
+            catch { return false; }
+            
+            bool hasScreenName = path.IndexOf("screen", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 path.IndexOf("backdrop", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 path.IndexOf("overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 path.IndexOf("black", StringComparison.OrdinalIgnoreCase) >= 0;
+            
+            // Require BOTH large quad AND name match to avoid false positives from broad "overlay"/"screen" names
+            return isLargeQuad && hasScreenName;
+        }
+
         private void UpdateLoadingOverlay(Vector3 headPos, Quaternion headRot)
         {
             var mode = Plugin.TransitionOverlay.Value;
             UpdateLoadingScreenBackground(mode);
             
-            if (s_overlay == 0) return;
+            if (s_overlay == 0 || OpenVR.Overlay == null) return;
             
             if (mode == TransitionOverlayMode.None)
             {
@@ -1297,7 +1413,7 @@ namespace NSLTVR
             }
             
             // Refresh texture pointer before showing/updating overlay to prevent color artifacts
-            if (_uiTex != null)
+            if (s_overlay != 0 && _uiTex != null)
             {
                 s_uiTexPtr = _uiTex.GetNativeTexturePtr();
             }
@@ -1307,9 +1423,22 @@ namespace NSLTVR
             if (want && !_overlayShown)
             {
                 PlaceOverlay(headPos, headRot);   // in front of you, level, a bit beyond the panel (seated space)
+                
+                // Re-apply alpha and texture bounds before showing overlay
+                OpenVR.Overlay.SetOverlayAlpha(s_overlay, 1f);
+                var b = new VRTextureBounds_t { uMin = 0f, uMax = 1f, vMin = 1f, vMax = 0f };
+                OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
+                
                 var se = OpenVR.Overlay.ShowOverlay(s_overlay);
-                _overlayShown = true;
-                Plugin.Log.LogInfo("OWNVR loading overlay shown: " + se);
+                _overlayShown = (se == EVROverlayError.None);
+                if (se != EVROverlayError.None)
+                {
+                    Plugin.Log.LogWarning("OWNVR ShowOverlay failed: " + se);
+                }
+                else
+                {
+                    Plugin.Log.LogInfo("OWNVR loading overlay shown");
+                }
             }
             else if (!want && _overlayShown)
             {
@@ -1317,7 +1446,7 @@ namespace NSLTVR
                 _overlayShown = false;
                 Plugin.Log.LogInfo("OWNVR loading overlay hidden");
             }
-            if (_overlayShown) GL.IssuePluginEvent(s_fnPtr, 3);   // refresh the overlay image (render thread)
+            if (_overlayShown && s_uiTexPtr != IntPtr.Zero) GL.IssuePluginEvent(s_fnPtr, 3);   // refresh the overlay image (render thread)
         }
 
         private static void PlaceOverlay(Vector3 headPos, Quaternion headRot)
@@ -2050,8 +2179,12 @@ namespace NSLTVR
             _panel.transform.localRotation = yaw;
             _panel.transform.localScale = new Vector3(w, w * UiH / UiW, 1f);
             var rend = _panel.GetComponent<Renderer>();
-            bool hideForTransition = Plugin.TransitionOverlay.Value == TransitionOverlayMode.None && LoadingScreenUp();
-            bool panelOn = !_overlayShown && !hideForTransition;   // while the loading overlay shows the same image, hide the in-world panel
+            // Only hide panel when: (overlay is shown AND mode != None) OR (mode == None AND loading screen is up)
+            // This prevents a failed overlay from leaving a blind black screen
+            var currentMode = Plugin.TransitionOverlay.Value;
+            bool hideForOverlay = _overlayShown && currentMode != TransitionOverlayMode.None;
+            bool hideForTransition = currentMode == TransitionOverlayMode.None && LoadingScreenUp();
+            bool panelOn = !hideForOverlay && !hideForTransition;
             if (_panel.activeSelf != panelOn) _panel.SetActive(panelOn);
             if (panelOn && !rend.enabled) rend.enabled = true;   // the game's LOD system likes to switch renderers off
         }
@@ -2163,6 +2296,15 @@ namespace NSLTVR
             _sceneEntryTime = Time.unscaledTime;
             // Restore character renderers on scene change
             RestoreCharacterRenderers();
+            
+            // Hide overlay and clear caches on scene load
+            if (s_overlay != 0 && OpenVR.Overlay != null)
+            {
+                OpenVR.Overlay.HideOverlay(s_overlay);
+            }
+            _overlayShown = false;
+            _loadingScreenGraphicCache.Clear();
+            _overlayCanvas = null;
             
             Plugin.Log.LogInfo(string.Format("[VR] Scene loaded event: '{0}' (buildIndex={1}), mode={2}, reset playability latch",
                 scene.name, scene.buildIndex, mode));
