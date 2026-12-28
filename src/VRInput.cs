@@ -319,11 +319,7 @@ namespace NSLTVR
             AddControl(InputControlType.Back, "Back");
         }
 
-        private static float _lastCostumeDebugLog = -1f;
-        private static bool _lastLoggedCostumeActive;
-        private const float CostumeDebugLogInterval = 0.3f;
-
-		public override void Update(ulong tick, float dt)
+  public override void Update(ulong tick, float dt)
         {
             VRControllers.Poll();
             VRControllers.Hand l = VRControllers.Left;
@@ -343,24 +339,6 @@ namespace NSLTVR
                     moveStick.x * cos - moveStick.y * sin,
                     moveStick.x * sin + moveStick.y * cos
                 );
-            }
-
-            bool dpadUp = l.Stick.y > 0.5f;
-            bool dpadDown = l.Stick.y < -0.5f;
-            bool dpadLeft = l.Stick.x < -0.5f;
-            bool dpadRight = l.Stick.x > 0.5f;
-
-            bool costumeChanged = isCostumeActive != _lastLoggedCostumeActive;
-            if ((costumeChanged || l.Stick.sqrMagnitude > 0.25f) &&
-                Time.unscaledTime - _lastCostumeDebugLog >= CostumeDebugLogInterval)
-            {
-                _lastCostumeDebugLog = Time.unscaledTime;
-                _lastLoggedCostumeActive = isCostumeActive;
-                Plugin.Log.LogInfo(string.Format(
-                    "[COSTUME_DEBUG] active={0} tScale={1:0.00} gYaw={2:0.0} rYaw={3:0.0} raw=({4:0.00},{5:0.00}) move=({6:0.00},{7:0.00}) dpad=({8},{9},{10},{11})",
-                    isCostumeActive, Time.timeScale, OwnVR.CurrentGameYaw, OwnVR.CurrentRigYaw,
-                    l.Stick.x, l.Stick.y, moveStick.x, moveStick.y,
-                    dpadUp, dpadDown, dpadLeft, dpadRight));
             }
 
             Stick(InputControlType.LeftStickLeft, InputControlType.LeftStickRight, InputControlType.LeftStickUp, InputControlType.LeftStickDown, moveStick, tick, dt);

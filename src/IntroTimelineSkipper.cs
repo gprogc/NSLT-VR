@@ -17,14 +17,12 @@ namespace NSLTVR
                 Type timelineHelperType = AccessTools.TypeByName("Playful.SuperLucky.Timeline.TimelineHelper");
                 if (timelineHelperType == null)
                 {
-                    Plugin.Log.LogInfo("IntroTimelineSkipper: TimelineHelper type not found, skipping patch.");
                     return;
                 }
 
                 MethodInfo startSequenceMethod = AccessTools.Method(timelineHelperType, "StartSequence");
                 if (startSequenceMethod == null)
                 {
-                    Plugin.Log.LogInfo("IntroTimelineSkipper: StartSequence method not found, skipping patch.");
                     return;
                 }
 
@@ -32,8 +30,6 @@ namespace NSLTVR
                     startSequenceMethod,
                     postfix: new HarmonyMethod(typeof(IntroTimelineSkipper), "StartSequencePostfix")
                 );
-
-                Plugin.Log.LogInfo("IntroTimelineSkipper: Successfully patched TimelineHelper.StartSequence().");
             }
             catch (Exception e)
             {
@@ -82,11 +78,6 @@ namespace NSLTVR
                     if (playableAsset != null)
                     {
                         Type timelineAssetType = playableAsset.GetType();
-                        Plugin.Log.LogInfo(string.Format(
-                            "IntroTimelineSkipper: playableAsset type: {0}, name: '{1}'",
-                            timelineAssetType.FullName,
-                            timelineAssetType.Name
-                        ));
 
                         // Try to get output tracks via reflection
                         MethodInfo getOutputTracksMethod = timelineAssetType.GetMethod("GetOutputTracks");
@@ -164,10 +155,6 @@ namespace NSLTVR
                             }
                         }
                     }
-                    else
-                    {
-                        Plugin.Log.LogInfo("IntroTimelineSkipper: playableAsset is null");
-                    }
                 }
                 catch (Exception dumpEx)
                 {
@@ -182,11 +169,6 @@ namespace NSLTVR
                     {
                         director.time = endTarget;
                         director.Evaluate();
-                        Plugin.Log.LogInfo(string.Format(
-                            "IntroTimelineSkipper: No dialogue clip found, seeking to endTarget {0:F2}s (duration: {1:F2}s)",
-                            endTarget,
-                            director.duration
-                        ));
                     }
                     return;
                 }
@@ -199,12 +181,6 @@ namespace NSLTVR
                 {
                     director.time = targetTime;
                     director.Evaluate();
-                    Plugin.Log.LogInfo(string.Format(
-                        "IntroTimelineSkipper: Seeking to {0:F2}s (earliestDialogueStart: {1:F2}s, duration: {2:F2}s)",
-                        targetTime,
-                        earliestDialogueStart,
-                        director.duration
-                    ));
                 }
             }
             catch (Exception e)
