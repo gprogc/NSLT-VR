@@ -12,7 +12,8 @@
 - Anti-Aliasing options available in the VR Options menu ("Off", "FXAA2", "FXAA3Console", "NFAA", "SSAA").
 - Option to disable/enable character status HUD.
 - Option to disable/enable Camera Intro (default to Disabled which skips camera flyby at the start of a level).
-- By default it hides black rectangle overlay that appears during transitions.
+- Remove black rectangle overlay that appears during transitions.
+- Option to set transition overlay panel to hidden/transparent/opaque.
 - Change vertical orbit around the character to be a circular arc similar to other third-person games.
 
 ## Screenshoots
