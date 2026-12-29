@@ -45,7 +45,7 @@ Support technewsguy:
 
 ### Windows
 
-1. Download `NSLT-VR-Setup-vX.Y.Z.exe` from the [latest release](https://github.com/technewsguy/NSLT-VR/releases/latest).
+1. Download `NSLT-VR-Setup-vX.Y.Z.exe` from the [latest release](https://github.com/gprogc/NSLT-VR/releases/latest).
 2. Close the game and double-click the installer. It finds the game in your Steam libraries (or use **Browse...**)
    and installs with one click. If Windows SmartScreen warns about an unknown app, click **More info > Run anyway**.
 3. If Steam is open, the installer offers to restart it so the game shows up in SteamVR's **VR** library tab.
