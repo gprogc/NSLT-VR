@@ -16,9 +16,8 @@
 - Change vertical orbit around the character to be a circular arc similar to other third-person games.
 
 ## Screenshoots
-<img width="1183" height="774" alt="vr_options_1" src="https://github.com/user-attachments/assets/155ff93f-06c7-4166-93bf-aa95bb175c38" />
-<img width="1287" height="858" alt="vr_options_2" src="https://github.com/user-attachments/assets/49c53964-9fdc-4777-8560-1e7d023a4c69" />
-
+<img width="1107" height="847" alt="vr_options_1" src="https://github.com/user-attachments/assets/d3e6de02-5fa2-4c30-8cf3-2296387aa30a" />
+<img width="1245" height="845" alt="vr_options_2" src="https://github.com/user-attachments/assets/9fc125c3-821b-4b9e-a4b3-e0eb9190b68a" />
 
 Play **New Super Lucky's Tale** (Steam, Windows) in a SteamVR headset, in the style of the original *Lucky's Tale* VR:
 you look down on a living diorama in true 3D while Lucky runs around in front of you.
