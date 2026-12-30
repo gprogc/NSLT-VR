@@ -40,6 +40,8 @@ namespace NSLTVR
         private int _origCullingMask;
         private CameraClearFlags _origClearFlags;
         private bool _desktopMirrored;
+        private float _mirrorEyeAspect = float.NaN, _mirrorScreenAspect = float.NaN;
+        private Vector2 _mirrorScale = Vector2.one, _mirrorOffset = Vector2.zero;
         private float _nextScan, _nextLog = 10f, _nextShot = 20f;
         private int _shot, _frames;
         private bool _ok;
@@ -48,6 +50,16 @@ namespace NSLTVR
         private bool _snapStickReady = true;
         private float _manualSnapOffset;
 		private Transform _lucky;
+		      // GetLuckyTransform cache: retry a miss at most every 0.25 s for the
+		      // component/reflection lookup, but throttle the full-scene
+		      // FindObjectsOfType<Transform>() fallback separately to every 2.0 s.
+		      // Cache per-component reflection metadata (type name / Transform
+		      // fields) keyed by component type.
+		      private float _nextLuckyRetry;
+		      private float _nextLuckySceneScan;
+		      private readonly Dictionary<System.Type, System.Reflection.FieldInfo[]> _luckyTransformFields = new Dictionary<System.Type, System.Reflection.FieldInfo[]>();
+		      private readonly Dictionary<System.Type, System.Reflection.PropertyInfo> _luckyBrainProps = new Dictionary<System.Type, System.Reflection.PropertyInfo>();
+		      private readonly Dictionary<string, System.Reflection.PropertyInfo> _luckyVcamProps = new Dictionary<string, System.Reflection.PropertyInfo>();
 		private float _lastTargetYaw;
         private bool _hasLastTargetYaw;
 		internal static float CurrentRigYaw;
@@ -80,6 +92,28 @@ namespace NSLTVR
         private int _lastRtWidth = 0, _lastRtHeight = 0;
         private int _lastRtMsaa = 0;
         private const float RT_RECREATE_COOLDOWN = 0.5f; // 500ms cooldown between recreations
+
+        // Cached OpenVR recommended render-target size: GetRecommendedRenderTargetSize is an
+        // OpenVR IPC call, so refresh at most every 2 s (and immediately on EyeResolutionScale /
+        // EyeMSAA config change, detected in RenderFrame) instead of every RenderFrame().
+        private uint _cachedRecW, _cachedRecH;
+        private float _nextRecSizeRefresh = -1f;
+        private float _lastSeenResScale = float.NaN;
+        private int _lastSeenMsaa = int.MinValue;
+        private const float REC_SIZE_REFRESH_INTERVAL = 2f;
+
+        private void GetCachedRecommendedSize(out uint w, out uint h)
+        {
+            float now = Time.realtimeSinceStartup;
+            if (_cachedRecW == 0 || _cachedRecH == 0 || now >= _nextRecSizeRefresh)
+            {
+                uint nw = 0, nh = 0;
+                OpenVR.System.GetRecommendedRenderTargetSize(ref nw, ref nh);
+                if (nw > 0 && nh > 0) { _cachedRecW = nw; _cachedRecH = nh; }
+                _nextRecSizeRefresh = now + REC_SIZE_REFRESH_INTERVAL;
+            }
+            w = _cachedRecW; h = _cachedRecH;
+        }
 
         // Cached reflection lookups for PlayerController (level playability checks)
         private static bool _playerCtrlLookedUp;
@@ -439,7 +473,7 @@ namespace NSLTVR
             long tInput = sw.ElapsedMilliseconds;
 
             uint w = 0, h = 0;
-            OpenVR.System.GetRecommendedRenderTargetSize(ref w, ref h);
+            GetCachedRecommendedSize(out w, out h);
             // "(Clone)" + LodSettings(IgnoreMe): keeps the game's GlobalLod system from switching our panel off.
             _root = new GameObject("NSLTVR_OwnRoot(Clone)");
             DontDestroyOnLoad(_root);
@@ -832,6 +866,8 @@ namespace NSLTVR
         private Transform GetLuckyTransform()
         {
             if (_lucky != null && _lucky.gameObject.activeInHierarchy) return _lucky;
+            _lucky = null; // destroyed / deactivated: force a fresh lookup below
+            if (Time.realtimeSinceStartup < _nextLuckyRetry) return null;
 
             var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
 
@@ -843,16 +879,29 @@ namespace NSLTVR
                 foreach (var comp in _game3d.GetComponents<Component>())
                 {
                     if (comp == null || comp is Transform) continue;
+                    System.Type ct = comp.GetType();
 
-                    if (comp.GetType().Name == "CinemachineBrain")
+                    if (ct.Name == "CinemachineBrain")
                     {
-                        var prop = comp.GetType().GetProperty("ActiveVirtualCamera", flags);
+                        System.Reflection.PropertyInfo prop;
+                        if (!_luckyBrainProps.TryGetValue(ct, out prop))
+                        {
+                            prop = ct.GetProperty("ActiveVirtualCamera", flags);
+                            _luckyBrainProps[ct] = prop;
+                        }
                         var vcam = prop != null ? prop.GetValue(comp, null) : null;
                         if (vcam != null)
                         {
+                            System.Type vt = vcam.GetType();
                             foreach (var targetName in new[] { "Follow", "LookAt" })
                             {
-                                var tp = vcam.GetType().GetProperty(targetName, flags);
+                                string vkey = vt.FullName + "." + targetName;
+                                System.Reflection.PropertyInfo tp;
+                                if (!_luckyVcamProps.TryGetValue(vkey, out tp))
+                                {
+                                    tp = vt.GetProperty(targetName, flags);
+                                    _luckyVcamProps[vkey] = tp;
+                                }
                                 var tr = tp != null ? tp.GetValue(vcam, null) as Transform : null;
                                 if (tr != null && Vector3.Distance(tr.position, camPos) > 1.5f)
                                 {
@@ -864,34 +913,48 @@ namespace NSLTVR
                     }
 
                     // 2. Check FramingCamera or other camera scripts for a Transform target > 1.5 units away
-                    foreach (var f in comp.GetType().GetFields(flags))
+                    System.Reflection.FieldInfo[] fields;
+                    if (!_luckyTransformFields.TryGetValue(ct, out fields))
                     {
-                        if (typeof(Transform).IsAssignableFrom(f.FieldType))
+                        var all = ct.GetFields(flags);
+                        var list = new System.Collections.Generic.List<System.Reflection.FieldInfo>();
+                        for (int i = 0; i < all.Length; i++)
+                            if (typeof(Transform).IsAssignableFrom(all[i].FieldType)) list.Add(all[i]);
+                        fields = list.ToArray();
+                        _luckyTransformFields[ct] = fields;
+                    }
+                    for (int fi = 0; fi < fields.Length; fi++)
+                    {
+                        var tr = fields[fi].GetValue(comp) as Transform;
+                        if (tr != null && tr.root != _game3d.transform.root && Vector3.Distance(tr.position, camPos) > 1.5f)
                         {
-                            var tr = f.GetValue(comp) as Transform;
-                            if (tr != null && tr.root != _game3d.transform.root && Vector3.Distance(tr.position, camPos) > 1.5f)
-                            {
-                                _lucky = tr;
-                                return _lucky;
-                            }
+                            _lucky = tr;
+                            return _lucky;
                         }
                     }
                 }
             }
 
-            // 3. Fallback: search scene objects named Lucky / Player (> 1.5 units from camera)
-            foreach (var tr in FindObjectsOfType<Transform>())
+            // 3. Fallback: search scene objects named Lucky / Player (> 1.5 units from camera).
+            // Throttled separately (2.0 s) from the faster component/reflection retry above,
+            // since FindObjectsOfType<Transform>() scans the whole scene.
+            if (Time.realtimeSinceStartup >= _nextLuckySceneScan)
             {
-                if (tr.parent == null && (tr.name.IndexOf("Lucky", StringComparison.OrdinalIgnoreCase) >= 0 || tr.name.IndexOf("Player", StringComparison.OrdinalIgnoreCase) >= 0))
+                foreach (var tr in FindObjectsOfType<Transform>())
                 {
-                    if (_game3d == null || Vector3.Distance(tr.position, _game3d.transform.position) > 1.5f)
+                    if (tr.parent == null && (tr.name.IndexOf("Lucky", StringComparison.OrdinalIgnoreCase) >= 0 || tr.name.IndexOf("Player", StringComparison.OrdinalIgnoreCase) >= 0))
                     {
-                        _lucky = tr;
-                        return _lucky;
+                        if (_game3d == null || Vector3.Distance(tr.position, _game3d.transform.position) > 1.5f)
+                        {
+                            _lucky = tr;
+                            return _lucky;
+                        }
                     }
                 }
+                _nextLuckySceneScan = Time.realtimeSinceStartup + 2.0f;
             }
 
+            _nextLuckyRetry = Time.realtimeSinceStartup + 0.25f;
             return null;
         }
 
@@ -902,8 +965,15 @@ namespace NSLTVR
             // Check if MSAA or resolution scale setting changed and recreate textures if needed
             int targetMsaa = Mathf.ClosestPowerOfTwo(Mathf.Clamp(Plugin.EyeMSAA.Value, 1, 8));
             float resScale = Mathf.Clamp(Plugin.EyeResolutionScale.Value, 0.5f, 2.5f);
+            // Config change: force an immediate recommended-size refresh (the 2 s TTL alone
+            // would delay a headset-resolution change by up to 2 s).
+            if (resScale != _lastSeenResScale || targetMsaa != _lastSeenMsaa)
+            {
+                _lastSeenResScale = resScale; _lastSeenMsaa = targetMsaa;
+                _nextRecSizeRefresh = 0f;
+            }
             uint w = 0, h = 0;
-            OpenVR.System.GetRecommendedRenderTargetSize(ref w, ref h);
+            GetCachedRecommendedSize(out w, out h);
             int targetW = Mathf.Max(64, Mathf.RoundToInt(w * resScale));
             int targetH = Mathf.Max(64, Mathf.RoundToInt(h * resScale));
             
@@ -1601,6 +1671,7 @@ namespace NSLTVR
         // the desktop picture over everything. They are hidden while the eyes render; the desktop keeps them.
         private readonly List<Renderer> _grabPass = new List<Renderer>();
         private readonly List<Renderer> _grabPassHidden = new List<Renderer>();
+        private readonly HashSet<int> _grabPassSet = new HashSet<int>();
         private float _nextGrabScan;
 
         private void HideGrabPassEffects(bool hide)
@@ -1611,24 +1682,41 @@ namespace NSLTVR
                 if (Time.realtimeSinceStartup >= _nextGrabScan)
                 {
                     _nextGrabScan = Time.realtimeSinceStartup + 2f;
-                    _grabPass.Clear();
+                    // Prune destroyed entries; rebuild the dedupe set from live
+                    // entries keyed by instance ID so destroyed Unity objects
+                    // are never passed to HashSet.Remove/Contains.
+                    for (int i = _grabPass.Count - 1; i >= 0; i--)
+                    {
+                        if (_grabPass[i] == null) _grabPass.RemoveAt(i);
+                    }
+                    _grabPassSet.Clear();
+                    for (int i = 0; i < _grabPass.Count; i++) _grabPassSet.Add(_grabPass[i].GetInstanceID());
                     foreach (var r in FindObjectsOfType<Renderer>())
                     {
+                        if (r == null || _grabPassSet.Contains(r.GetInstanceID())) continue;
                         var m = r.sharedMaterial;
                         if (m != null && m.shader != null && m.shader.name.IndexOf("grabpass", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             _grabPass.Add(r);
+                            _grabPassSet.Add(r.GetInstanceID());
                             Note(r, "hiding screen-grab effect '" + r.name + "' (" + m.shader.name + ") in VR");
                         }
                     }
                 }
                 _grabPassHidden.Clear();
-                foreach (var r in _grabPass)
+                for (int i = 0; i < _grabPass.Count; i++)
+                {
+                    var r = _grabPass[i];
                     if (r != null && r.enabled) { r.enabled = false; _grabPassHidden.Add(r); }
+                }
             }
             else
             {
-                foreach (var r in _grabPassHidden) if (r != null) r.enabled = true;
+                for (int i = 0; i < _grabPassHidden.Count; i++)
+                {
+                    var r = _grabPassHidden[i];
+                    if (r != null) r.enabled = true;
+                }
                 _grabPassHidden.Clear();
             }
         }
@@ -1773,33 +1861,29 @@ namespace NSLTVR
             }
             _frames++;
             
-            // Mirror left eye to desktop monitor if enabled
+            // Mirror left eye to desktop monitor if enabled. Scale/offset depend only on
+            // eye + screen aspect, so cache them and recompute only when either changes.
             if (Plugin.DesktopView.Value == DesktopViewMode.Mirror && _game3d != null && _rt[0] != null)
             {
-                // Blit left eye texture to screen with aspect-correct scaling (center-crop, no stretching)
                 float eyeAspect = (float)_rt[0].width / _rt[0].height;
                 float screenAspect = Screen.width / (float)Screen.height;
-                Vector2 scale = Vector2.one;
-                Vector2 offset = Vector2.zero;
-                
-                if (screenAspect > eyeAspect)
+                if (eyeAspect != _mirrorEyeAspect || screenAspect != _mirrorScreenAspect)
                 {
-                    // Monitor is wider than VR eye texture (standard 16:9 case): keep full width, crop top/bottom
-                    scale.x = 1.0f;
-                    offset.x = 0.0f;
-                    scale.y = eyeAspect / screenAspect;  // < 1.0f, e.g., 1.0 / 1.777 = 0.5625
-                    offset.y = (1.0f - scale.y) * 0.5f;  // Center vertically
+                    _mirrorEyeAspect = eyeAspect; _mirrorScreenAspect = screenAspect;
+                    if (screenAspect > eyeAspect)
+                    {
+                        // Monitor is wider than VR eye texture (standard 16:9 case): keep full width, crop top/bottom
+                        _mirrorScale = new Vector2(1.0f, eyeAspect / screenAspect);
+                        _mirrorOffset = new Vector2(0.0f, (1.0f - _mirrorScale.y) * 0.5f);
+                    }
+                    else
+                    {
+                        // Monitor is narrower or equal (portrait/ultrawide edge case): keep full height, crop left/right
+                        _mirrorScale = new Vector2(screenAspect / eyeAspect, 1.0f);
+                        _mirrorOffset = new Vector2((1.0f - _mirrorScale.x) * 0.5f, 0.0f);
+                    }
                 }
-                else
-                {
-                    // Monitor is narrower or equal (portrait/ultrawide edge case): keep full height, crop left/right
-                    scale.y = 1.0f;
-                    offset.y = 0.0f;
-                    scale.x = screenAspect / eyeAspect;
-                    offset.x = (1.0f - scale.x) * 0.5f;  // Center horizontally
-                }
-                
-                Graphics.Blit(_rt[0], null, scale, offset);
+                Graphics.Blit(_rt[0], null, _mirrorScale, _mirrorOffset);
             }
             
             GL.IssuePluginEvent(s_fnPtr, 1);
@@ -2070,6 +2154,13 @@ namespace NSLTVR
 
         // Menus/HUD end up in _uiTex: dedicated UI cameras (no Default layer) are pointed at it, and
         // screen-space canvases are moved onto our canvas camera.
+        // ScanUi runs every 0.5 s from Update(); the full FindObjectsOfType<Canvas>() scan is
+        // throttled to 2 s and reuses a cached list, re-scanning only when a cached canvas is
+        // destroyed or a new one may have appeared. Camera.allCameras is cheap (no allocation
+        // beyond the internal list) and stays every call so newly-enabled UI cameras are caught.
+        private readonly List<Canvas> _scanCanvases = new List<Canvas>();
+        private float _nextCanvasScan;
+
         private void ScanUi()
         {
             if (_uiTex == null) return;
@@ -2082,8 +2173,21 @@ namespace NSLTVR
                 if (c.cullingMask != 0 && (c.cullingMask & 1) == 0) _uiCams.Add(c);
             }
             KeepUiCamerasOnPanel();
-            foreach (var cv in FindObjectsOfType<Canvas>())
+            if (Time.realtimeSinceStartup >= _nextCanvasScan)
             {
+                _nextCanvasScan = Time.realtimeSinceStartup + 2f;
+                _scanCanvases.Clear();
+                foreach (var cv in FindObjectsOfType<Canvas>()) if (cv != null) _scanCanvases.Add(cv);
+            }
+            else
+            {
+                // Drop destroyed canvases from the cache so the loop below never touches them.
+                for (int i = _scanCanvases.Count - 1; i >= 0; i--)
+                    if (_scanCanvases[i] == null) _scanCanvases.RemoveAt(i);
+            }
+            for (int ci = 0; ci < _scanCanvases.Count; ci++)
+            {
+                var cv = _scanCanvases[ci];
                 if (cv == null || !cv.isRootCanvas || cv.renderMode == RenderMode.WorldSpace) continue;
                 if (cv.renderMode == RenderMode.ScreenSpaceOverlay)
                 {
@@ -2292,6 +2396,9 @@ namespace NSLTVR
         {
             // Reset playability latch on any scene load (including hub re-entry)
             _levelPlayable = false;
+            // Allow an immediate Lucky lookup (including the scene-scan fallback) in the new scene.
+            _nextLuckyRetry = 0f;
+            _nextLuckySceneScan = 0f;
             _playableFrameCount = 0;
             _sceneEntryTime = Time.unscaledTime;
             // Restore character renderers on scene change
@@ -2305,6 +2412,10 @@ namespace NSLTVR
             _overlayShown = false;
             _loadingScreenGraphicCache.Clear();
             _overlayCanvas = null;
+            _grabPass.Clear();
+            _grabPassHidden.Clear();
+            _grabPassSet.Clear();
+            _nextGrabScan = 0f;
             
             Plugin.Log.LogInfo(string.Format("[VR] Scene loaded event: '{0}' (buildIndex={1}), mode={2}, reset playability latch",
                 scene.name, scene.buildIndex, mode));
@@ -2360,7 +2471,7 @@ namespace NSLTVR
             // Only suppress desktop 3D rendering when in Mirror mode (not Spectator)
             // NEVER permanently zero _game3d.cullingMask - VR eye cameras copy it every frame
             bool shouldBeMirrored = Plugin.DesktopView.Value == DesktopViewMode.Mirror;
-            if (shouldBeMirrored && _game3d != null)
+            if (shouldBeMirrored && _game3d != null && !_desktopMirrored && _game3d.cullingMask != 0)
             {
                 // Save current mask before temporary suppression
                 _origCullingMask = _game3d.cullingMask;
