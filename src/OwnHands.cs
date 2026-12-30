@@ -21,6 +21,7 @@ namespace NSLTVR
             public GameObject Go;
             public bool Failed;
             public GameObject Guide;
+            public List<GuideLabel> GuideLabels;
             public Dictionary<string, string> PartNames = new Dictionary<string, string>();       // render model name -> component name
             public Dictionary<string, Vector3> PartCenters = new Dictionary<string, Vector3>();   // component name -> centre (controller space)
         }
@@ -65,6 +66,7 @@ namespace NSLTVR
 
         // ---- Controls guide (like the original Lucky's Tale): labels next to each button, shown on the title screen.
         private class Label { public string Part; public Vector3 Offset; public string Text; }
+        private class GuideLabel { public Transform Child; public TextMesh Tm; public Renderer Mr; }
 
         private static readonly Label[] LeftLabels =
         {
@@ -106,6 +108,7 @@ namespace NSLTVR
             guide.layer = OwnVR.OverlayLayer;
             guide.transform.SetParent(h.Go.transform, false);
             h.Guide = guide;
+            h.GuideLabels = new List<GuideLabel>();
             foreach (var l in left ? LeftLabels : RightLabels)
             {
                 Vector3 at;
@@ -127,6 +130,7 @@ namespace NSLTVR
                 var mr = t.GetComponent<MeshRenderer>();
                 mr.sharedMaterial = _textMat;
                 mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                h.GuideLabels.Add(new GuideLabel { Child = t.transform, Tm = tm, Mr = mr });
 
                 // Dark drop shadow (drawn first) so the labels stay readable over the bright title screen.
                 var s = new GameObject("NSLTVR_LabelShadow");
@@ -157,19 +161,36 @@ namespace NSLTVR
             }
         }
 
-        // Is the game's pause menu (the book) open? Checked a few times a second.
-        private static bool s_pauseOpen;
-        private static float s_nextPauseCheck;
+        // Is the game's pause menu (the book) open? The controller is cached by
+        // reference (Unity's overloaded == treats a destroyed object as null, so a
+        // destroyed controller falls through to a throttled rescan); a live
+        // reference is re-checked cheaply every call via isActiveAndEnabled.
+        // Cache is invalidated on scene change.
+        private static Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController s_pauseController;
+        private static int s_pauseSceneBuildIndex = -1;
+        private static float s_nextPauseCheck = -1f;
 
         private static bool PauseMenuOpen()
         {
-            if (Time.unscaledTime >= s_nextPauseCheck)
+            try
             {
+                int scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex;
+                if (scene != s_pauseSceneBuildIndex)
+                {
+                    s_pauseSceneBuildIndex = scene;
+                    s_pauseController = null;
+                    s_nextPauseCheck = -1f;
+                }
+                if (s_pauseController != null) return s_pauseController.isActiveAndEnabled;
+                if (Time.unscaledTime < s_nextPauseCheck) return false;
                 s_nextPauseCheck = Time.unscaledTime + 0.25f;
-                var pm = UnityEngine.Object.FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
-                s_pauseOpen = pm != null && pm.isActiveAndEnabled;
+                s_pauseController = UnityEngine.Object.FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+                return s_pauseController != null && s_pauseController.isActiveAndEnabled;
             }
-            return s_pauseOpen;
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool GuideWanted()
@@ -220,15 +241,13 @@ namespace NSLTVR
                 if (h.Guide != null)
                 {
                     if (h.Guide.activeSelf != guide) h.Guide.SetActive(guide);
-                    if (guide)
-                        foreach (Transform child in h.Guide.transform)
+                    if (guide && h.GuideLabels != null)
+                        foreach (var gl in h.GuideLabels)
                         {
-                            var tm = child.GetComponent<TextMesh>();
-                            if (tm == null) continue;
+                            if (gl.Child == null || gl.Tm == null || gl.Mr == null) continue;
                             // face the viewer (TextMesh reads along +x with +z pointing away from the reader)
-                            child.rotation = Quaternion.LookRotation(child.position - headWorld, Vector3.up);
-                            var mr = child.GetComponent<Renderer>();
-                            if (!mr.enabled) mr.enabled = true;
+                            gl.Child.rotation = Quaternion.LookRotation(gl.Child.position - headWorld, Vector3.up);
+                            if (!gl.Mr.enabled) gl.Mr.enabled = true;
                         }
                 }
             }
@@ -238,6 +257,7 @@ namespace NSLTVR
         {
             if (h.Go != null) UnityEngine.Object.Destroy(h.Go);
             h.Go = null;
+            h.GuideLabels = null;
             h.Index = idx;
             h.ModelName = null;
             h.Pending = null;

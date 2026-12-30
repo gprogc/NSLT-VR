@@ -412,45 +412,55 @@ namespace NSLTVR
             UpdateWithValue(down, Mathf.Max(0f, -y), tick, dt);
         }
 
-        // Cached helper to detect if costume selection screen is active (no per-frame allocations)
-        // Uses TTL caching with Time.unscaledTime to avoid expensive FindObjectsOfType calls every frame.
-        private static bool _costumeSelectionActive;
-        private static float _costumeSelectionCheckTime = -1f;
+        // Cached costume-camera lookup: no FindObjectsOfType / allocation on the hot path.
+        // A found camera is cached by reference and re-validated cheaply every call
+        // (Unity's overloaded == treats destroyed objects as null, so a destroyed
+        // camera automatically falls through to a rescan). Negative results are
+        // TTL-throttled so a missing camera is not re-searched every frame.
+        // Only "UIScreenCostumeCamera" / "PaperDollCamera" (not "CostumeCamera",
+        // and never the always-present "CostumesUI" Canvas) count, and only when
+        // enabled && activeInHierarchy. Cache is invalidated on scene change.
+        private static Camera _cachedCostumeCam1;
+        private static Camera _cachedCostumeCam2;
+        private static int _costumeSceneBuildIndex = -1;
+        private static float _costumeNextScanTime = -1f;
         private const float CostumeSelectionCacheTTL = 0.25f;
+
+        private static bool IsCostumeCamActive(Camera cam)
+        {
+            return cam != null && cam.enabled && cam.gameObject != null && cam.gameObject.activeInHierarchy;
+        }
+
+        private static Camera FindCostumeCamera(string name)
+        {
+            GameObject go = GameObject.Find(name);
+            return go != null ? go.GetComponent<Camera>() : null;
+        }
 
         private static bool IsCostumeSelectionActive()
         {
-            // Return cached value if still within TTL
-            if (Time.unscaledTime - _costumeSelectionCheckTime < CostumeSelectionCacheTTL)
-                return _costumeSelectionActive;
-
-            _costumeSelectionCheckTime = Time.unscaledTime;
-            _costumeSelectionActive = false;
-
             try
             {
-                // Check for UIScreenCostumeCamera or PaperDollCamera in the scene
-                // (CostumeCamera is not used in this game per log analysis)
-                var cameras = UnityEngine.Object.FindObjectsOfType<Camera>();
-                foreach (var cam in cameras)
+                int scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex;
+                if (scene != _costumeSceneBuildIndex)
                 {
-                    if (cam != null && cam.gameObject != null && cam.enabled && cam.gameObject.activeInHierarchy)
-                    {
-                        string name = cam.gameObject.name;
-                        if (name == "UIScreenCostumeCamera" || name == "PaperDollCamera")
-                        {
-                            _costumeSelectionActive = true;
-                            break;
-                        }
-                    }
+                    _costumeSceneBuildIndex = scene;
+                    _cachedCostumeCam1 = null;
+                    _cachedCostumeCam2 = null;
+                    _costumeNextScanTime = -1f;
                 }
+                if (_cachedCostumeCam1 != null || _cachedCostumeCam2 != null)
+                    return IsCostumeCamActive(_cachedCostumeCam1) || IsCostumeCamActive(_cachedCostumeCam2);
+                if (Time.unscaledTime < _costumeNextScanTime) return false;
+                _costumeNextScanTime = Time.unscaledTime + CostumeSelectionCacheTTL;
+                _cachedCostumeCam1 = FindCostumeCamera("UIScreenCostumeCamera");
+                _cachedCostumeCam2 = FindCostumeCamera("PaperDollCamera");
+                return IsCostumeCamActive(_cachedCostumeCam1) || IsCostumeCamActive(_cachedCostumeCam2);
             }
             catch
             {
-                // Silently fail if detection doesn't work
+                return false;
             }
-
-            return _costumeSelectionActive;
         }
 
         protected override void Vibrate(float leftMotor, float rightMotor)
