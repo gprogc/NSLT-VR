@@ -2716,10 +2716,24 @@ namespace NSLTVR
 
             private class LabelEntry
             {
+                // Typed fast paths (no reflection per frame): TMP_Text covers
+                // TextMeshPro/TextMeshProUGUI, Text covers UnityEngine.UI.Text.
+                public TMP_Text Tmp;
+                public Text UiText;
+                // Fallback only: bound delegates created once in RebuildEntries.
                 public Component Comp;
-                public PropertyInfo TextProp;
-                public MethodInfo ForceMeshUpdate;
+                public Func<string> GetText;
+                public Action<string> SetText;
+                public Action ForceMesh;
             }
+
+            private class TextAccessor
+            {
+                public PropertyInfo TextProp;
+                public MethodInfo ForceMeshMethod;
+            }
+
+            private static Dictionary<Type, TextAccessor> _accessorCache;
 
             private List<LabelEntry> _entries;
             private int _cachedChildCount = -1;
@@ -2736,60 +2750,84 @@ namespace NSLTVR
                 EnforceLabel();
             }
 
+            private static TextAccessor GetAccessor(Type type)
+            {
+                if (_accessorCache == null) _accessorCache = new Dictionary<Type, TextAccessor>();
+                TextAccessor accessor;
+                if (_accessorCache.TryGetValue(type, out accessor)) return accessor;
+                PropertyInfo textProp = type.GetProperty("text", BindingFlags.Instance | BindingFlags.Public);
+                if (textProp == null || !textProp.CanWrite || textProp.PropertyType != typeof(string))
+                {
+                    _accessorCache[type] = null;
+                    return null;
+                }
+                accessor = new TextAccessor();
+                accessor.TextProp = textProp;
+                accessor.ForceMeshMethod = type.GetMethod("ForceMeshUpdate", BindingFlags.Instance | BindingFlags.Public);
+                _accessorCache[type] = accessor;
+                return accessor;
+            }
+
             private void RebuildEntries()
             {
                 _entries = new List<LabelEntry>();
                 HashSet<Component> seen = new HashSet<Component>();
 
-                // Fast path: TMP_Text covers both TextMeshPro (3D) and TextMeshProUGUI (UI),
-                // which is what the pause-menu buttons actually use. Cache the "text"
-                // property / ForceMeshUpdate once per type instead of per component.
-                PropertyInfo tmpTextProp = typeof(TMP_Text).GetProperty("text", BindingFlags.Instance | BindingFlags.Public);
-                MethodInfo tmpForceMesh = typeof(TMP_Text).GetMethod("ForceMeshUpdate", BindingFlags.Instance | BindingFlags.Public);
-                if (tmpTextProp != null && tmpTextProp.CanWrite)
+                // Typed fast paths: TMP_Text covers both TextMeshPro (3D) and
+                // TextMeshProUGUI (UI), which is what the pause-menu buttons
+                // actually use. No reflection on the per-frame path.
+                foreach (TMP_Text tmp in GetComponentsInChildren<TMP_Text>(true))
                 {
-                    foreach (TMP_Text tmp in GetComponentsInChildren<TMP_Text>(true))
-                    {
-                        if (tmp == null || !seen.Add(tmp)) continue;
-                        LabelEntry entry = new LabelEntry();
-                        entry.Comp = tmp;
-                        entry.TextProp = tmpTextProp;
-                        entry.ForceMeshUpdate = tmpForceMesh;
-                        _entries.Add(entry);
-                    }
+                    if (tmp == null || !seen.Add(tmp)) continue;
+                    LabelEntry entry = new LabelEntry();
+                    entry.Tmp = tmp;
+                    _entries.Add(entry);
                 }
 
-                PropertyInfo uiTextProp = typeof(Text).GetProperty("text", BindingFlags.Instance | BindingFlags.Public);
-                if (uiTextProp != null && uiTextProp.CanWrite)
+                foreach (Text txt in GetComponentsInChildren<Text>(true))
                 {
-                    foreach (Text txt in GetComponentsInChildren<Text>(true))
-                    {
-                        if (txt == null || !seen.Add(txt)) continue;
-                        LabelEntry entry = new LabelEntry();
-                        entry.Comp = txt;
-                        entry.TextProp = uiTextProp;
-                        entry.ForceMeshUpdate = null;
-                        _entries.Add(entry);
-                    }
+                    if (txt == null || !seen.Add(txt)) continue;
+                    LabelEntry entry = new LabelEntry();
+                    entry.UiText = txt;
+                    _entries.Add(entry);
                 }
 
-                // Fallback: any other component with a settable string "text" property.
+                // Fallback: any other component with a settable string "text"
+                // property. Reflection is resolved once per Type (static
+                // cache) and bound into delegates once per component here,
+                // so EnforceLabel never touches reflection.
                 foreach (Component comp in GetComponentsInChildren<Component>(true))
                 {
                     if (comp == null || seen.Contains(comp)) continue;
-                    PropertyInfo textProp = comp.GetType().GetProperty("text", BindingFlags.Instance | BindingFlags.Public);
-                    if (textProp != null && textProp.CanWrite && textProp.PropertyType == typeof(string))
+                    TextAccessor accessor = GetAccessor(comp.GetType());
+                    if (accessor == null) continue;
+                    seen.Add(comp);
+                    LabelEntry entry = new LabelEntry();
+                    entry.Comp = comp;
+                    Component captured = comp;
+                    PropertyInfo prop = accessor.TextProp;
+                    entry.GetText = delegate { return prop.GetValue(captured, null) as string; };
+                    entry.SetText = delegate(string value) { prop.SetValue(captured, value, null); };
+                    if (accessor.ForceMeshMethod != null)
                     {
-                        seen.Add(comp);
-                        LabelEntry entry = new LabelEntry();
-                        entry.Comp = comp;
-                        entry.TextProp = textProp;
-                        entry.ForceMeshUpdate = comp.GetType().GetMethod("ForceMeshUpdate", BindingFlags.Instance | BindingFlags.Public);
-                        _entries.Add(entry);
+                        MethodInfo method = accessor.ForceMeshMethod;
+                        entry.ForceMesh = delegate { method.Invoke(captured, null); };
                     }
+                    _entries.Add(entry);
                 }
                 _cachedChildCount = transform.childCount;
                 _entriesDirty = false;
+            }
+
+            private void LogEnforcement(Component comp, string currentText)
+            {
+                if (_lastLoggedTargetLabel != TargetLabel)
+                {
+                    _lastLoggedTargetLabel = TargetLabel;
+                    Plugin.Log.LogInfo("[NSLTVR] VRButtonLabelKeeper on '" + gameObject.name
+                        + "' enforcing TargetLabel='" + TargetLabel + "' on "
+                        + comp.GetType().FullName + " (was '" + currentText + "')");
+                }
             }
 
             private void EnforceLabel()
@@ -2808,15 +2846,34 @@ namespace NSLTVR
 
                 foreach (LabelEntry entry in _entries)
                 {
-                    Component comp = entry.Comp;
-                    if (comp == null)
+                    // Typed fast paths first: direct .text access, no reflection.
+                    if (entry.Tmp != null)
+                    {
+                        if (entry.Tmp.text != null && entry.Tmp.text != TargetLabel)
+                        {
+                            LogEnforcement(entry.Tmp, entry.Tmp.text);
+                            entry.Tmp.text = TargetLabel;
+                            entry.Tmp.ForceMeshUpdate();
+                        }
+                        continue;
+                    }
+                    if (entry.UiText != null)
+                    {
+                        if (entry.UiText.text != null && entry.UiText.text != TargetLabel)
+                        {
+                            LogEnforcement(entry.UiText, entry.UiText.text);
+                            entry.UiText.text = TargetLabel;
+                        }
+                        continue;
+                    }
+
+                    // Fallback: bound delegates only (no reflection per frame).
+                    if (entry.Comp == null || entry.GetText == null)
                     {
                         _entriesDirty = true;
                         continue;
                     }
-
-                    string currentText = entry.TextProp.GetValue(comp, null) as string;
-
+                    string currentText = entry.GetText();
                     // Unconditionally overwrite any non-null text that is not already
                     // the target label. The previous keyword allow-list (Option/Game/
                     // World Scale/...) let cloned "Game Options" text survive whenever
@@ -2825,18 +2882,9 @@ namespace NSLTVR
                     // the label is unchanged, so this stays cheap per frame.
                     if (currentText != null && currentText != TargetLabel)
                     {
-                        if (_lastLoggedTargetLabel != TargetLabel)
-                        {
-                            _lastLoggedTargetLabel = TargetLabel;
-                            Plugin.Log.LogInfo("[NSLTVR] VRButtonLabelKeeper on '" + gameObject.name
-                                + "' enforcing TargetLabel='" + TargetLabel + "' on "
-                                + comp.GetType().FullName + " (was '" + currentText + "')");
-                        }
-                        entry.TextProp.SetValue(comp, TargetLabel, null);
-                        if (entry.ForceMeshUpdate != null)
-                        {
-                            entry.ForceMeshUpdate.Invoke(comp, null);
-                        }
+                        LogEnforcement(entry.Comp, currentText);
+                        entry.SetText(TargetLabel);
+                        if (entry.ForceMesh != null) entry.ForceMesh();
                     }
                 }
             }
@@ -3208,11 +3256,14 @@ namespace NSLTVR
             // CRITICAL FIX: Check for Escape key FIRST before any early returns
             // This ensures Escape always works to close VR panel, even during suppress frames
             bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
-            
+            // Single read per frame: VRControllers.Right is a struct copy, so
+            // re-reading .StickClick in each guard below would re-copy it.
+            bool r3Pressed = VRControllers.Right.StickClick;
+
             // CRITICAL FIX: Block native close/resume when suppress frames are active and R3 is not pressed
             // This prevents the pause book from closing immediately after pressing B in VR Options
             // BUT allow Escape to proceed even during suppress frames
-            if (manager._suppressBackFrames > 0 && !VRControllers.Right.StickClick && !escapePressed)
+            if (manager._suppressBackFrames > 0 && !r3Pressed && !escapePressed)
             {
                 return false; // Block native Update() to prevent resume/close, except for Escape
             }
@@ -3220,26 +3271,26 @@ namespace NSLTVR
             // CRITICAL FIX: Guarantee HandleVRSubmenuInput() runs when _panelOpen is true (unless R3/StickClick is pressed)
             // If B closes the VR sub-menu, return false from Prefix for that frame to prevent native Update() from acting on the same press
             // BUT allow Escape to close the panel even during suppress frames
-            if ((manager._panelOpen || escapePressed) && !VRControllers.Right.StickClick)
+            if ((manager._panelOpen || escapePressed) && !r3Pressed)
             {
                 bool panelWasOpen = manager._panelOpen;
-                
+
                 // If Escape is pressed and panel is open, close it immediately
                 if (escapePressed && panelWasOpen)
                 {
                     manager.CloseVRPanel();
                     return false; // Block native Update() to prevent resume/close on the same Escape press
                 }
-                
+
                 manager.HandleVRSubmenuInput();
-                
+
                 // If B was pressed and panel is now closed, return false to prevent native Update() from acting on that same press
                 // This prevents the pause book from closing/resuming when B is pressed in VR Options sub-menu
                 if (panelWasOpen && !manager._panelOpen)
                 {
                     return false; // Block native Update() to prevent resume/close on the same B press
                 }
-                
+
                 return false; // Block native Update() to prevent resume/close while VR panel is open
             }
 
@@ -3310,7 +3361,17 @@ namespace NSLTVR
             try
             {
                 var activeDevice = InControl.InputManager.ActiveDevice;
-                
+
+                // Fast path: same device and every member already cached.
+                // Missing B/Cancel WasPressed members fall through so the
+                // slow path below retries caching them.
+                if (activeDevice != null && _cachedActiveDevice == activeDevice
+                    && _cachedActions != null && _cachedBProp != null && _cachedCancelProp != null
+                    && _cachedWasPressedMethod != null && _cachedCancelWasPressedMethod != null)
+                {
+                    return true;
+                }
+
                 // Check if device changed
                 Type currentDeviceType = (activeDevice != null) ? activeDevice.GetType() : null;
                 if (_cachedActiveDevice != activeDevice || _cachedActiveDeviceType != currentDeviceType)
@@ -3396,14 +3457,18 @@ namespace NSLTVR
             // CRITICAL FIX: Check for Escape key FIRST, before any early returns
             // This ensures Escape always works to close VR panel, even during suppress frames
             bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
-            
+            VRPauseMenuManager manager = Manager;
+            // Single read per frame: VRControllers.Right is a struct copy, so
+            // re-reading .StickClick in each guard below would re-copy it.
+            bool r3Pressed = VRControllers.Right.StickClick;
+
             // CRITICAL FIX: Block/intercept the specific native back/cancel/close/unpause caller (or InControl Cancel/Back consumption)
             // ONLY while _panelOpen || _suppressBackFrames > 0, while still allowing R3 (StickClick) to close the pause book
             // BUT allow Escape to proceed even during suppress frames
-            if (Manager != null && (Manager._panelOpen || Manager._suppressBackFrames > 0))
+            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0))
             {
                 // Only allow R3 (StickClick) or Escape to proceed - block all other input including B and Cancel
-                if (!VRControllers.Right.StickClick && !escapePressed)
+                if (!r3Pressed && !escapePressed)
                 {
                     return; // Block all input while panel is open or suppress frames are active, except R3 and Escape
                 }
@@ -3412,9 +3477,9 @@ namespace NSLTVR
             // Handle Escape key (keyboard fallback) - always process if pressed
             if (escapePressed)
             {
-                if (Manager != null && Manager._panelOpen)
+                if (manager != null && manager._panelOpen)
                 {
-                    Manager.CloseVRPanel();
+                    manager.CloseVRPanel();
                 }
                 return;
             }
@@ -3429,19 +3494,21 @@ namespace NSLTVR
                 }
                 else
                 {
-                    // Check B button action using cached members
-                    if (_cachedBProp != null && _cachedActions != null)
+                    // Check B button action using cached members. Test the
+                    // WasPressed method first so a missing method skips the
+                    // B property GetValue entirely.
+                    if (_cachedWasPressedMethod != null && _cachedBProp != null && _cachedActions != null)
                     {
                         object bAction = _cachedBProp.GetValue(_cachedActions, null);
-                        if (bAction != null && _cachedWasPressedMethod != null)
+                        if (bAction != null)
                         {
                             bool wasPressed = (bool)_cachedWasPressedMethod.Invoke(bAction, null);
                             if (wasPressed)
                             {
                                 // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
-                                if (Manager != null && Manager._panelOpen)
+                                if (manager != null && manager._panelOpen)
                                 {
-                                    Manager.CloseVRPanel();
+                                    manager.CloseVRPanel();
                                 }
                                 return;
                             }
@@ -3449,18 +3516,18 @@ namespace NSLTVR
                     }
 
                     // Check Cancel action as fallback using cached members
-                    if (_cachedCancelProp != null && _cachedActions != null)
+                    if (_cachedCancelWasPressedMethod != null && _cachedCancelProp != null && _cachedActions != null)
                     {
                         object cancelAction = _cachedCancelProp.GetValue(_cachedActions, null);
-                        if (cancelAction != null && _cachedCancelWasPressedMethod != null)
+                        if (cancelAction != null)
                         {
                             bool wasPressed = (bool)_cachedCancelWasPressedMethod.Invoke(cancelAction, null);
                             if (wasPressed)
                             {
                                 // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
-                                if (Manager != null && Manager._panelOpen)
+                                if (manager != null && manager._panelOpen)
                                 {
-                                    Manager.CloseVRPanel();
+                                    manager.CloseVRPanel();
                                 }
                                 return;
                             }
@@ -3478,9 +3545,9 @@ namespace NSLTVR
             // We now hide only the UIList, not the entire controller, so checking activeInHierarchy would cause false auto-close
             if (_pauseMenuController == null)
             {
-                if (Manager != null)
+                if (manager != null && manager._panelOpen)
                 {
-                    Manager.CloseVRPanel();
+                    manager.CloseVRPanel();
                 }
             }
         }
