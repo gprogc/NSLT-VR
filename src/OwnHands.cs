@@ -273,11 +273,48 @@ namespace NSLTVR
             }
         }
 
+        public void Dispose()
+        {
+            foreach (var h in _hands)
+            {
+                if (h.Go != null)
+                {
+                    MeshFilter mf = h.Go.GetComponent<MeshFilter>();
+                    if (mf != null && mf.sharedMesh != null)
+                    {
+                        Mesh mesh = mf.sharedMesh;
+                        mf.sharedMesh = null;
+                        UnityEngine.Object.Destroy(mesh);
+                    }
+                    UnityEngine.Object.Destroy(h.Go);
+                    h.Go = null;
+                }
+                h.CachedRenderer = null;
+                h.Guide = null;
+                h.GuideLabels = null;
+            }
+            if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
+            if (_textMat != null) { UnityEngine.Object.Destroy(_textMat); _textMat = null; }
+            if (_shadowMat != null) { UnityEngine.Object.Destroy(_shadowMat); _shadowMat = null; }
+            if (_lineMat != null) { UnityEngine.Object.Destroy(_lineMat); _lineMat = null; }
+        }
+
         private void Reset(HandVis h, uint idx)
         {
-            if (h.Go != null) UnityEngine.Object.Destroy(h.Go);
+            if (h.Go != null)
+            {
+                MeshFilter mf = h.Go.GetComponent<MeshFilter>();
+                if (mf != null && mf.sharedMesh != null)
+                {
+                    Mesh mesh = mf.sharedMesh;
+                    mf.sharedMesh = null;
+                    UnityEngine.Object.Destroy(mesh);
+                }
+                UnityEngine.Object.Destroy(h.Go);
+            }
             h.Go = null;
             h.CachedRenderer = null;
+            h.Guide = null;
             h.GuideLabels = null;
             h.Index = idx;
             h.ModelName = null;

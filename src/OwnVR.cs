@@ -2496,6 +2496,8 @@ namespace NSLTVR
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
             Camera.onPreCull -= OnAnyPreCull;
             Camera.onPostRender -= OnAnyPostRender;
+            if (_hands != null) _hands.Dispose();
+            _input.Dispose();
             DisposeNativeResources();
             // Never leave the desktop camera suppressed if we are torn down mid-frame.
             if (_desktopMirrored && _game3d != null)

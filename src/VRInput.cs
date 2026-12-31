@@ -628,6 +628,13 @@ namespace NSLTVR
         private GameObject _leftGo, _rightGo;
         private Material _matLeft;
 
+        public void Dispose()
+        {
+            if (_box != null) { UnityEngine.Object.Destroy(_box); _box = null; }
+            if (_matLeft != null) { UnityEngine.Object.Destroy(_matLeft); _matLeft = null; }
+            if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
+        }
+
         // Controller shapes are ordinary scene objects under the rig (see VRController for why), drawn on top.
         public void CreateControllerObjects(Transform rig, Shader shader)
         {

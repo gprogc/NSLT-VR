@@ -119,6 +119,7 @@ namespace NSLTVR
             Application.onBeforeRender -= OnBeforeRender;
             Camera.onPreCull -= OnAnyPreCull;
             Camera.onPostRender -= OnAnyPostRender;
+            _input.Dispose();
         }
 
         // ------------------------------------------------------------------ setup
