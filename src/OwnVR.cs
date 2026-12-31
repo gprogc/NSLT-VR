@@ -1910,6 +1910,7 @@ namespace NSLTVR
         private readonly HashSet<int> _logged = new HashSet<int>();
         private GameObject _panel;
         private bool _panelInit;
+        private bool _nativeResourcesDisposed;
         private Vector3 _panelAnchor;
         private float _panelYaw, _panelTargetYaw;
 
@@ -2370,7 +2371,68 @@ namespace NSLTVR
             for (int i = 0; i < 2; i++)
                 if (s_instance._rt[i] != null) { s_instance._rt[i].Release(); s_instance._rt[i] = null; }
             QuitTrace("eye textures released");
-            if (s_instance._alphaOne != null) { UnityEngine.Object.Destroy(s_instance._alphaOne); s_instance._alphaOne = null; }
+            s_instance.DisposeNativeResources();
+            QuitTrace("native resources disposed");
+        }
+
+        // Releases the UI panel's native resources (textures, panel mesh/material, UI cameras).
+        // Runs at most once: BeginQuit() calls it after the render-thread sync, and OnDestroy()
+        // calls it again as a fallback for teardown paths that never went through BeginQuit().
+        // Must not be called while any UI camera can still render into _uiTex.
+        private void DisposeNativeResources()
+        {
+            if (_nativeResourcesDisposed) return;
+            _nativeResourcesDisposed = true;
+
+            // Detach the panel's shared assets before destroying the GameObject so the
+            // explicit Destroy() calls below are the ones that free them.
+            if (_panel != null)
+            {
+                MeshFilter mf = _panel.GetComponent<MeshFilter>();
+                if (mf != null && mf.sharedMesh != null)
+                {
+                    Mesh mesh = mf.sharedMesh;
+                    mf.sharedMesh = null;
+                    UnityEngine.Object.Destroy(mesh);
+                }
+                Renderer rend = _panel.GetComponent<Renderer>();
+                if (rend != null && rend.sharedMaterial != null)
+                {
+                    Material mat = rend.sharedMaterial;
+                    rend.sharedMaterial = null;
+                    UnityEngine.Object.Destroy(mat);
+                }
+                UnityEngine.Object.Destroy(_panel);
+                _panel = null;
+            }
+
+            // Destroy UI cameras before _uiTex: they all render into it.
+            foreach (KeyValuePair<string, Camera> kvp in _canvasCams)
+            {
+                Camera c = kvp.Value;
+                if (c != null && c.gameObject != null) UnityEngine.Object.Destroy(c.gameObject);
+            }
+            _canvasCams.Clear();
+            if (_uiClear != null)
+            {
+                if (_uiClear.gameObject != null) UnityEngine.Object.Destroy(_uiClear.gameObject);
+                _uiClear = null;
+            }
+            if (_uiCanvasCam != null)
+            {
+                if (_uiCanvasCam.gameObject != null) UnityEngine.Object.Destroy(_uiCanvasCam.gameObject);
+                _uiCanvasCam = null;
+            }
+
+            if (_uiTex != null) { _uiTex.Release(); UnityEngine.Object.Destroy(_uiTex); _uiTex = null; }
+            if (_rawTex != null) { UnityEngine.Object.Destroy(_rawTex); _rawTex = null; }
+            if (_alphaOne != null) { UnityEngine.Object.Destroy(_alphaOne); _alphaOne = null; }
+
+            _uiOrigDepth.Clear();
+            _logged.Clear();
+            _seenCams.Clear();
+            _seenCanvases.Clear();
+            _loadingScreenGraphicCache.Clear();
         }
 
         private void Awake()
@@ -2431,8 +2493,10 @@ namespace NSLTVR
         // By now no frames have been queued for a while, so the render thread is no longer inside OpenVR.
         private void OnDestroy()
         {
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
             Camera.onPreCull -= OnAnyPreCull;
             Camera.onPostRender -= OnAnyPostRender;
+            DisposeNativeResources();
             // Never leave the desktop camera suppressed if we are torn down mid-frame.
             if (_desktopMirrored && _game3d != null)
             {
