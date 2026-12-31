@@ -19,6 +19,7 @@ namespace NSLTVR
             public List<string> Pending;
             public List<CombineInstance> Parts;
             public GameObject Go;
+            public Renderer CachedRenderer;
             public bool Failed;
             public GameObject Guide;
             public List<GuideLabel> GuideLabels;
@@ -193,6 +194,17 @@ namespace NSLTVR
             }
         }
 
+        private static bool s_isTitleScreen;
+        private static float s_nextTitleCheck = -1f;
+
+        private static bool IsTitleScreen()
+        {
+            if (Time.unscaledTime < s_nextTitleCheck) return s_isTitleScreen;
+            s_nextTitleCheck = Time.unscaledTime + 0.25f;
+            s_isTitleScreen = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name == "TitleScreen";
+            return s_isTitleScreen;
+        }
+
         private static bool GuideWanted()
         {
             switch (Plugin.ControlsGuide.Value)
@@ -200,11 +212,13 @@ namespace NSLTVR
                 case ControlsGuideMode.Never: return false;
                 case ControlsGuideMode.Always: return true;
                 case ControlsGuideMode.TitleScreen:
-                    return UnityEngine.SceneManagement.SceneManager.GetActiveScene().name == "TitleScreen";
+                    return IsTitleScreen();
                 default:   // TitleScreenAndPause
-                    return UnityEngine.SceneManagement.SceneManager.GetActiveScene().name == "TitleScreen" || PauseMenuOpen();
+                    return IsTitleScreen() || PauseMenuOpen();
             }
         }
+
+        private float _nextRoleCheck = -1f;
 
         public void Update(TrackedDevicePose_t[] poses, Vector3 headWorld)
         {
@@ -215,10 +229,16 @@ namespace NSLTVR
             // Brighter controllers while the guide is up, so you can see what is being labelled.
             float vis = guide ? Mathf.Max(0.8f, Plugin.ControllerVisibility.Value) : Plugin.ControllerVisibility.Value;
             if (!Mathf.Approximately(vis, _appliedVis)) ApplyTint(vis);
+            bool checkRoles = Time.unscaledTime >= _nextRoleCheck;
+            if (checkRoles) _nextRoleCheck = Time.unscaledTime + 0.25f;
             foreach (var h in _hands)
             {
-                uint idx = OpenVR.System.GetTrackedDeviceIndexForControllerRole(h.Role);
-                if (idx != h.Index) Reset(h, idx);
+                uint idx = h.Index;
+                if (checkRoles)
+                {
+                    idx = OpenVR.System.GetTrackedDeviceIndexForControllerRole(h.Role);
+                    if (idx != h.Index) Reset(h, idx);
+                }
                 if (idx == OpenVR.k_unTrackedDeviceIndexInvalid || h.Failed) continue;
                 if (h.Go == null) { Load(h); continue; }
 
@@ -234,8 +254,8 @@ namespace NSLTVR
                 h.Go.transform.localRotation = q;
                 // Scale the controller model itself so it appears at true 1:1 real-world size in the player's hands
                 h.Go.transform.localScale = Vector3.one * worldScale;
-                var r = h.Go.GetComponent<Renderer>();
-                if (!r.enabled) r.enabled = true;   // the game's LOD system switches renderers off
+                if (h.CachedRenderer == null) h.CachedRenderer = h.Go.GetComponent<Renderer>();
+                if (h.CachedRenderer != null && !h.CachedRenderer.enabled) h.CachedRenderer.enabled = true;   // the game's LOD system switches renderers off
 
                 if (guide && h.Guide == null) BuildGuide(h);
                 if (h.Guide != null)
@@ -257,6 +277,7 @@ namespace NSLTVR
         {
             if (h.Go != null) UnityEngine.Object.Destroy(h.Go);
             h.Go = null;
+            h.CachedRenderer = null;
             h.GuideLabels = null;
             h.Index = idx;
             h.ModelName = null;
@@ -326,6 +347,7 @@ namespace NSLTVR
             h.Go.transform.SetParent(_parent, false);
             h.Go.AddComponent<MeshFilter>().sharedMesh = combined;
             var mr = h.Go.AddComponent<MeshRenderer>();
+            h.CachedRenderer = mr;
             mr.sharedMaterial = _mat;
             mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             mr.receiveShadows = false;

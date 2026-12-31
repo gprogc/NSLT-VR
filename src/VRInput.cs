@@ -480,6 +480,7 @@ namespace NSLTVR
         private Material _mat;
 
         private int _dashState = -1, _focusState = -1;
+        private float _nextSteamVRStateCheck = -1f;
 
         // Logs SteamVR dashboard / input-focus changes and long frame stalls, to diagnose "stuck behind the dashboard".
         private void LogSteamVRState()
@@ -490,6 +491,8 @@ namespace NSLTVR
                 Plugin.Log.LogInfo(string.Format("Frame stall: {0:0.0}s (scene '{1}'). SteamVR may show its dashboard/last frame during this.",
                     dt, UnityEngine.SceneManagement.SceneManager.GetActiveScene().name));
             }
+            if (Time.unscaledTime < _nextSteamVRStateCheck) return;
+            _nextSteamVRStateCheck = Time.unscaledTime + 0.25f;
             try
             {
                 CVRSystem sys = OpenVR.System;
