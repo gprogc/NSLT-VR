@@ -2631,18 +2631,16 @@ namespace NSLTVR
 
             EnsureVrOptionsLabelCache();
 
-            // Check the main button label - unconditionally enforce "VR Options"
-            if (_cachedVrOptionsLabel != null && _cachedVrOptionsLabel.text != "VR Options")
-            {
-                _cachedVrOptionsLabel.text = "VR Options";
-                _cachedVrOptionsLabel.ForceMeshUpdate();
-            }
-
-            // Also check for any Text components that might have been reset - unconditionally enforce
+            // Index-based loops: arrays have no enumerator allocation, but
+            // foreach over arrays in Unity 2017.4 still boxes the enumerator
+            // in some IL paths; index loops are unconditionally allocation-free.
+            // Semantics unchanged: every cached component is checked every
+            // frame and only written (and ForceMeshUpdate'd) when text differs.
             if (_cachedVrOptionsTexts != null)
             {
-                foreach (var txt in _cachedVrOptionsTexts)
+                for (int i = 0; i < _cachedVrOptionsTexts.Length; i++)
                 {
+                    Text txt = _cachedVrOptionsTexts[i];
                     if (txt != null && txt.text != "VR Options")
                     {
                         txt.text = "VR Options";
@@ -2652,14 +2650,26 @@ namespace NSLTVR
 
             if (_cachedVrOptionsTmps != null)
             {
-                foreach (var tmp in _cachedVrOptionsTmps)
+                for (int i = 0; i < _cachedVrOptionsTmps.Length; i++)
                 {
+                    TMP_Text tmp = _cachedVrOptionsTmps[i];
                     if (tmp != null && tmp.text != "VR Options")
                     {
                         tmp.text = "VR Options";
                         tmp.ForceMeshUpdate();
                     }
                 }
+            }
+
+            // _cachedVrOptionsLabel (the _buttonLabel field) is already a member
+            // of _cachedVrOptionsTmps (GetComponentsInChildren includes the
+            // button's own label child), so the previous separate check was a
+            // duplicate write + ForceMeshUpdate on the same component. Only
+            // enforce it separately when the array cache is unavailable.
+            if (_cachedVrOptionsTmps == null && _cachedVrOptionsLabel != null && _cachedVrOptionsLabel.text != "VR Options")
+            {
+                _cachedVrOptionsLabel.text = "VR Options";
+                _cachedVrOptionsLabel.ForceMeshUpdate();
             }
         }
 
@@ -2720,11 +2730,14 @@ namespace NSLTVR
                 // TextMeshPro/TextMeshProUGUI, Text covers UnityEngine.UI.Text.
                 public TMP_Text Tmp;
                 public Text UiText;
-                // Fallback only: bound delegates created once in RebuildEntries.
+                // Fallback only: resolved once per Type in GetAccessor and stored
+                // directly here (no delegate/closure allocations per rebuild).
+                // EnforceLabel calls TextProp/ForceMeshMethod directly; the
+                // per-frame cost is one PropertyInfo.GetValue/SetValue, same
+                // as the previous delegate indirection minus the closure.
                 public Component Comp;
-                public Func<string> GetText;
-                public Action<string> SetText;
-                public Action ForceMesh;
+                public PropertyInfo TextProp;
+                public MethodInfo ForceMeshMethod;
             }
 
             private class TextAccessor
@@ -2736,6 +2749,7 @@ namespace NSLTVR
             private static Dictionary<Type, TextAccessor> _accessorCache;
 
             private List<LabelEntry> _entries;
+            private HashSet<Component> _seen;
             private int _cachedChildCount = -1;
             private bool _entriesDirty;
             private string _lastLoggedTargetLabel;
@@ -2770,8 +2784,14 @@ namespace NSLTVR
 
             private void RebuildEntries()
             {
-                _entries = new List<LabelEntry>();
-                HashSet<Component> seen = new HashSet<Component>();
+                // Reuse the list and seen set across rebuilds: childCount changes
+                // are rare (clone/attach), so allocating a fresh List/HashSet on
+                // every rebuild was pure GC churn on weaker CPUs.
+                if (_entries == null) _entries = new List<LabelEntry>();
+                else _entries.Clear();
+                if (_seen == null) _seen = new HashSet<Component>();
+                else _seen.Clear();
+                HashSet<Component> seen = _seen;
 
                 // Typed fast paths: TMP_Text covers both TextMeshPro (3D) and
                 // TextMeshProUGUI (UI), which is what the pause-menu buttons
@@ -2794,8 +2814,8 @@ namespace NSLTVR
 
                 // Fallback: any other component with a settable string "text"
                 // property. Reflection is resolved once per Type (static
-                // cache) and bound into delegates once per component here,
-                // so EnforceLabel never touches reflection.
+                // cache) and stored directly on the entry here, so
+                // EnforceLabel never touches reflection lookup.
                 foreach (Component comp in GetComponentsInChildren<Component>(true))
                 {
                     if (comp == null || seen.Contains(comp)) continue;
@@ -2804,15 +2824,8 @@ namespace NSLTVR
                     seen.Add(comp);
                     LabelEntry entry = new LabelEntry();
                     entry.Comp = comp;
-                    Component captured = comp;
-                    PropertyInfo prop = accessor.TextProp;
-                    entry.GetText = delegate { return prop.GetValue(captured, null) as string; };
-                    entry.SetText = delegate(string value) { prop.SetValue(captured, value, null); };
-                    if (accessor.ForceMeshMethod != null)
-                    {
-                        MethodInfo method = accessor.ForceMeshMethod;
-                        entry.ForceMesh = delegate { method.Invoke(captured, null); };
-                    }
+                    entry.TextProp = accessor.TextProp;
+                    entry.ForceMeshMethod = accessor.ForceMeshMethod;
                     _entries.Add(entry);
                 }
                 _cachedChildCount = transform.childCount;
@@ -2843,50 +2856,53 @@ namespace NSLTVR
                 {
                     RebuildEntries();
                 }
+// Index-based loop: avoids List<T> enumerator allocation per frame.
+for (int i = 0; i < _entries.Count; i++)
+{
+    LabelEntry entry = _entries[i];
+    // Typed fast paths first: direct .text access, no reflection.
+    if (entry.Tmp != null)
+    {
+        if (entry.Tmp.text != null && entry.Tmp.text != TargetLabel)
+        {
+            LogEnforcement(entry.Tmp, entry.Tmp.text);
+            entry.Tmp.text = TargetLabel;
+            entry.Tmp.ForceMeshUpdate();
+        }
+        continue;
+    }
 
-                foreach (LabelEntry entry in _entries)
-                {
-                    // Typed fast paths first: direct .text access, no reflection.
-                    if (entry.Tmp != null)
-                    {
-                        if (entry.Tmp.text != null && entry.Tmp.text != TargetLabel)
-                        {
-                            LogEnforcement(entry.Tmp, entry.Tmp.text);
-                            entry.Tmp.text = TargetLabel;
-                            entry.Tmp.ForceMeshUpdate();
-                        }
-                        continue;
-                    }
-                    if (entry.UiText != null)
-                    {
-                        if (entry.UiText.text != null && entry.UiText.text != TargetLabel)
-                        {
-                            LogEnforcement(entry.UiText, entry.UiText.text);
-                            entry.UiText.text = TargetLabel;
-                        }
-                        continue;
-                    }
+    if (entry.UiText != null)
+    {
+        if (entry.UiText.text != null && entry.UiText.text != TargetLabel)
+        {
+            LogEnforcement(entry.UiText, entry.UiText.text);
+            entry.UiText.text = TargetLabel;
+        }
+        continue;
+    }
 
-                    // Fallback: bound delegates only (no reflection per frame).
-                    if (entry.Comp == null || entry.GetText == null)
-                    {
-                        _entriesDirty = true;
-                        continue;
-                    }
-                    string currentText = entry.GetText();
-                    // Unconditionally overwrite any non-null text that is not already
-                    // the target label. The previous keyword allow-list (Option/Game/
-                    // World Scale/...) let cloned "Game Options" text survive whenever
-                    // it did not match a keyword, and let localized variants slip through.
-                    // The text != TargetLabel check already skips ForceMeshUpdate when
-                    // the label is unchanged, so this stays cheap per frame.
-                    if (currentText != null && currentText != TargetLabel)
-                    {
-                        LogEnforcement(entry.Comp, currentText);
-                        entry.SetText(TargetLabel);
-                        if (entry.ForceMesh != null) entry.ForceMesh();
-                    }
-                }
+    // Fallback: cached PropertyInfo/MethodInfo only (no reflection
+    // lookup per frame, no delegate indirection).
+    if (entry.Comp == null || entry.TextProp == null)
+    {
+        _entriesDirty = true;
+        continue;
+    }
+    string currentText = entry.TextProp.GetValue(entry.Comp, null) as string;
+    // Unconditionally overwrite any non-null text that is not already
+    // the target label. The previous keyword allow-list (Option/Game/
+    // World Scale/...) let cloned "Game Options" text survive whenever
+    // it did not match a keyword, and let localized variants slip through.
+    // The text != TargetLabel check already skips ForceMeshUpdate when
+    // the label is unchanged, so this stays cheap per frame.
+    if (currentText != null && currentText != TargetLabel)
+    {
+        LogEnforcement(entry.Comp, currentText);
+        entry.TextProp.SetValue(entry.Comp, TargetLabel, null);
+        if (entry.ForceMeshMethod != null) entry.ForceMeshMethod.Invoke(entry.Comp, null);
+    }
+}
             }
         }
 
@@ -3593,20 +3609,26 @@ namespace NSLTVR
         private static bool Prefix(UnityEngine.Playables.PlayableDirector __instance)
         {
             VRPauseMenuManager manager = VRPauseMenuManager.Instance;
-            
+
             // Block PlayableDirector.Play when panel is open, during suppress frames, and B button is not held
             if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
             {
-                // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive)
-                string goName = __instance.gameObject.name.ToLowerInvariant();
-                bool isAllowed = goName.Contains("flutterpages") || goName.Contains("book") || goName.Contains("flip") || goName.Contains("page");
-                
+                // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive).
+                // Zero-allocation: IndexOf(OrdinalIgnoreCase) on the original name instead of
+                // ToLowerInvariant() + Contains(), which allocated a new string on every blocked Play().
+                string goName = __instance != null && __instance.gameObject != null ? __instance.gameObject.name : null;
+                bool isAllowed = goName != null &&
+                    (goName.IndexOf("flutterpages", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     goName.IndexOf("book", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     goName.IndexOf("flip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     goName.IndexOf("page", StringComparison.OrdinalIgnoreCase) >= 0);
+
                 if (!isAllowed)
                 {
                     return false; // Prevent original method from running
                 }
             }
-            
+
             return true; // Allow original method to run normally
         }
     }
