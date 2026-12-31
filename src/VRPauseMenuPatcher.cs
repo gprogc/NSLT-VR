@@ -111,6 +111,10 @@ namespace NSLTVR
         // This prevents UIPauseMenuController's native B/Back handler from also triggering resume/close
         internal int _suppressBackFrames = 0;
 
+        // Set by Cycle* helpers when a config value actually changes; consumed by
+        // CloseVRPanel() so Config.Save() runs only when the panel session dirtied state.
+        private bool _vrSettingsDirty;
+
         // CRITICAL FIX: Guard flag to prevent VRPauseMenuLifecycleWatcher.OnDisable from clearing
         // _originalPauseMenuButtons while CloseVRPanel() is actively running.
         private static bool _isClosingPanel;
@@ -1091,6 +1095,7 @@ namespace NSLTVR
             LayoutRebuilder.ForceRebuildLayoutImmediate(listVisualRoot.transform as RectTransform);
 
             _panelOpen = true;
+            _vrSettingsDirty = false;
 
             Type uiListType = uiList.GetType();
             // CRITICAL FIX: Reset UIList's internal selection index to 0 so World Scale is highlighted first
@@ -1690,8 +1695,14 @@ namespace NSLTVR
                 // Play the back button click sound when closing VR Options sub-menu
                 PlayUISound(_backSfxEvent ?? _clickSfxEvent, null);
 
-                // Save config changes
-                Plugin.Instance.Config.Save();
+                // Save config changes only when a Cycle* actually changed a value
+                // during this panel session (avoids redundant disk writes on
+                // open-then-close-without-changes, incl. auto-close paths).
+                if (_vrSettingsDirty)
+                {
+                    _vrSettingsDirty = false;
+                    Plugin.Instance.Config.Save();
+                }
 
                 var pauseMenuController = GetCachedPauseMenuController();
                 if (pauseMenuController != null)
@@ -1894,46 +1905,67 @@ namespace NSLTVR
             }
         }
 
+        // Shared helpers for the 9 Cycle* methods: advance to the next preset
+        // (wrapping), refresh the button label, and mark the session dirty.
+        // Float presets use nearest-value matching (config may hold a value
+        // between presets); enum/string presets use exact (case-insensitive
+        // for strings) matching with a default index for unrecognized values.
+        private static int NextPresetIndexFloat(float[] presets, float current)
+        {
+            int closestIndex = 0;
+            float minDiff = float.MaxValue;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                float diff = Mathf.Abs(presets[i] - current);
+                if (diff < minDiff) { minDiff = diff; closestIndex = i; }
+            }
+            return (closestIndex + 1) % presets.Length;
+        }
+
+        private static int NextPresetIndexEnum<T>(T[] presets, T current, int defaultIndex) where T : struct
+        {
+            int closestIndex = defaultIndex;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                if (EqualityComparer<T>.Default.Equals(presets[i], current)) { closestIndex = i; break; }
+            }
+            return (closestIndex + 1) % presets.Length;
+        }
+
+        private static int NextPresetIndexString(string[] presets, string current, int defaultIndex)
+        {
+            int closestIndex = defaultIndex;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                if (string.Equals(presets[i], current, StringComparison.OrdinalIgnoreCase)) { closestIndex = i; break; }
+            }
+            return (closestIndex + 1) % presets.Length;
+        }
+
+        private void UpdateCycleLabel(UIButton button, string newLabel, ref TMP_Text labelFieldRef)
+        {
+            if (button == null) return;
+            var keeper = button.GetComponentInChildren<VRButtonLabelKeeper>(true);
+            if (keeper != null) keeper.TargetLabel = newLabel;
+            SetAllLabelTexts(button, newLabel, ref labelFieldRef);
+        }
+
+        private void MarkVRSettingChanged(string settingName, object newValue)
+        {
+            _vrSettingsDirty = true;
+            OnVRSettingChanged(settingName, newValue);
+        }
+
         /// <summary>
         /// Cycles the World Scale value forward through presets and updates the label.
         /// </summary>
         internal void CycleWorldScale()
         {
-            // Find current preset index or default to nearest
-            float current = Plugin.WorldScale.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < worldScalePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(worldScalePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentWorldScalePresetIndex = (closestIndex + 1) % worldScalePresets.Length;
+            _currentWorldScalePresetIndex = NextPresetIndexFloat(worldScalePresets, Plugin.WorldScale.Value);
             float newValue = worldScalePresets[_currentWorldScalePresetIndex];
-            
             Plugin.WorldScale.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatWorldScaleLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_worldScaleButton != null)
-            {
-                var keeper = _worldScaleButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_worldScaleButton, newLabel, ref _worldScaleLabel);
-            }
-            
-            OnVRSettingChanged("World Scale", newValue);
+            UpdateCycleLabel(_worldScaleButton, FormatWorldScaleLabel(newValue), ref _worldScaleLabel);
+            MarkVRSettingChanged("World Scale", newValue);
         }
 
         /// <summary>
@@ -1941,39 +1973,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleCameraMode()
         {
-            // Find current preset index or default to nearest
-            YawFollowMode current = Plugin.YawMode.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < cameraModePresets.Length; i++)
-            {
-                if (cameraModePresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentCameraModePresetIndex = (closestIndex + 1) % cameraModePresets.Length;
+            _currentCameraModePresetIndex = NextPresetIndexEnum(cameraModePresets, Plugin.YawMode.Value, 0);
             YawFollowMode newValue = cameraModePresets[_currentCameraModePresetIndex];
-            
             Plugin.YawMode.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatCameraModeLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_cameraModeButton != null)
-            {
-                var keeper = _cameraModeButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_cameraModeButton, newLabel, ref _cameraModeLabel);
-            }
-            
-            OnVRSettingChanged("Camera Mode", newValue.ToString());
+            UpdateCycleLabel(_cameraModeButton, FormatCameraModeLabel(newValue), ref _cameraModeLabel);
+            MarkVRSettingChanged("Camera Mode", newValue.ToString());
         }
 
         /// <summary>
@@ -1981,41 +1985,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleSnapAngle()
         {
-            // Find current preset index or default to nearest
-            float current = Plugin.SnapAngle.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < snapAnglePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(snapAnglePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentSnapAnglePresetIndex = (closestIndex + 1) % snapAnglePresets.Length;
+            _currentSnapAnglePresetIndex = NextPresetIndexFloat(snapAnglePresets, Plugin.SnapAngle.Value);
             float newValue = snapAnglePresets[_currentSnapAnglePresetIndex];
-            
             Plugin.SnapAngle.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatSnapAngleLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_snapAngleButton != null)
-            {
-                var keeper = _snapAngleButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_snapAngleButton, newLabel, ref _snapAngleLabel);
-            }
-            
-            OnVRSettingChanged("Snap Angle", newValue.ToString());
+            UpdateCycleLabel(_snapAngleButton, FormatSnapAngleLabel(newValue), ref _snapAngleLabel);
+            MarkVRSettingChanged("Snap Angle", newValue.ToString());
         }
 
         /// <summary>
@@ -2023,39 +1997,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleDesktopView()
         {
-            // Find current preset index or default to nearest
-            DesktopViewMode current = Plugin.DesktopView.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < desktopViewPresets.Length; i++)
-            {
-                if (desktopViewPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentDesktopViewPresetIndex = (closestIndex + 1) % desktopViewPresets.Length;
+            _currentDesktopViewPresetIndex = NextPresetIndexEnum(desktopViewPresets, Plugin.DesktopView.Value, 0);
             DesktopViewMode newValue = desktopViewPresets[_currentDesktopViewPresetIndex];
-            
             Plugin.DesktopView.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatDesktopViewLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_desktopViewButton != null)
-            {
-                var keeper = _desktopViewButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_desktopViewButton, newLabel, ref _desktopViewLabel);
-            }
-            
-            OnVRSettingChanged("Desktop View", newValue.ToString());
+            UpdateCycleLabel(_desktopViewButton, FormatDesktopViewLabel(newValue), ref _desktopViewLabel);
+            MarkVRSettingChanged("Desktop View", newValue.ToString());
         }
 
         /// <summary>
@@ -2063,41 +2009,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleRenderScale()
         {
-            // Find current preset index or default to nearest
-            float current = Plugin.EyeResolutionScale.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < renderScalePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(renderScalePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentRenderScalePresetIndex = (closestIndex + 1) % renderScalePresets.Length;
+            _currentRenderScalePresetIndex = NextPresetIndexFloat(renderScalePresets, Plugin.EyeResolutionScale.Value);
             float newValue = renderScalePresets[_currentRenderScalePresetIndex];
-            
             Plugin.EyeResolutionScale.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatRenderScaleLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_renderScaleButton != null)
-            {
-                var keeper = _renderScaleButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_renderScaleButton, newLabel, ref _renderScaleLabel);
-            }
-            
-            OnVRSettingChanged("Render Scale", newValue.ToString());
+            UpdateCycleLabel(_renderScaleButton, FormatRenderScaleLabel(newValue), ref _renderScaleLabel);
+            MarkVRSettingChanged("Render Scale", newValue.ToString());
         }
 
         /// <summary>
@@ -2105,39 +2021,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleAntiAliasing()
         {
-            // Find current preset index or default to nearest (case-insensitive match)
-            string current = Plugin.EyeAntiAliasing.Value;
-            int closestIndex = 2; // Default to FXAA3Console if unrecognized
-            for (int i = 0; i < antiAliasingPresets.Length; i++)
-            {
-                if (string.Equals(antiAliasingPresets[i], current, StringComparison.OrdinalIgnoreCase))
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentAntiAliasingPresetIndex = (closestIndex + 1) % antiAliasingPresets.Length;
+            _currentAntiAliasingPresetIndex = NextPresetIndexString(antiAliasingPresets, Plugin.EyeAntiAliasing.Value, 2);
             string newValue = antiAliasingPresets[_currentAntiAliasingPresetIndex];
-            
             Plugin.EyeAntiAliasing.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatAntiAliasingLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_antiAliasingButton != null)
-            {
-                var keeper = _antiAliasingButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_antiAliasingButton, newLabel, ref _antiAliasingLabel);
-            }
-            
-            OnVRSettingChanged("Anti-Aliasing", newValue);
+            UpdateCycleLabel(_antiAliasingButton, FormatAntiAliasingLabel(newValue), ref _antiAliasingLabel);
+            MarkVRSettingChanged("Anti-Aliasing", newValue);
         }
 
         /// <summary>
@@ -2145,39 +2033,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleTransitionOverlay()
         {
-            // Find current preset index or default to nearest
-            TransitionOverlayMode current = Plugin.TransitionOverlay.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < transitionOverlayPresets.Length; i++)
-            {
-                if (transitionOverlayPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentTransitionOverlayPresetIndex = (closestIndex + 1) % transitionOverlayPresets.Length;
+            _currentTransitionOverlayPresetIndex = NextPresetIndexEnum(transitionOverlayPresets, Plugin.TransitionOverlay.Value, 0);
             TransitionOverlayMode newValue = transitionOverlayPresets[_currentTransitionOverlayPresetIndex];
-            
             Plugin.TransitionOverlay.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatTransitionOverlayLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_transitionOverlayButton != null)
-            {
-                var keeper = _transitionOverlayButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_transitionOverlayButton, newLabel, ref _transitionOverlayLabel);
-            }
-            
-            OnVRSettingChanged("Transition Overlay", newValue.ToString());
+            UpdateCycleLabel(_transitionOverlayButton, FormatTransitionOverlayLabel(newValue), ref _transitionOverlayLabel);
+            MarkVRSettingChanged("Transition Overlay", newValue.ToString());
         }
 
         /// <summary>
@@ -2185,39 +2045,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleStatusHud()
         {
-            // Find current preset index or default to nearest
-            StatusHudMode current = Plugin.StatusHud.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < statusHudPresets.Length; i++)
-            {
-                if (statusHudPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentStatusHudPresetIndex = (closestIndex + 1) % statusHudPresets.Length;
+            _currentStatusHudPresetIndex = NextPresetIndexEnum(statusHudPresets, Plugin.StatusHud.Value, 0);
             StatusHudMode newValue = statusHudPresets[_currentStatusHudPresetIndex];
-            
             Plugin.StatusHud.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatStatusHudLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_statusHudButton != null)
-            {
-                var keeper = _statusHudButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_statusHudButton, newLabel, ref _statusHudLabel);
-            }
-            
-            OnVRSettingChanged("Status HUD", newValue.ToString());
+            UpdateCycleLabel(_statusHudButton, FormatStatusHudLabel(newValue), ref _statusHudLabel);
+            MarkVRSettingChanged("Status HUD", newValue.ToString());
         }
 
         /// <summary>
@@ -2338,39 +2170,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleCameraIntro()
         {
-            // Find current preset index or default to nearest
-            CameraIntroMode current = Plugin.CameraIntro.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < cameraIntroPresets.Length; i++)
-            {
-                if (cameraIntroPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentCameraIntroPresetIndex = (closestIndex + 1) % cameraIntroPresets.Length;
+            _currentCameraIntroPresetIndex = NextPresetIndexEnum(cameraIntroPresets, Plugin.CameraIntro.Value, 0);
             CameraIntroMode newValue = cameraIntroPresets[_currentCameraIntroPresetIndex];
-            
             Plugin.CameraIntro.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatCameraIntroLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_cameraIntroButton != null)
-            {
-                var keeper = _cameraIntroButton.GetComponentInChildren<VRButtonLabelKeeper>(true);
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                SetAllLabelTexts(_cameraIntroButton, newLabel, ref _cameraIntroLabel);
-            }
-            
-            OnVRSettingChanged("Camera Intro", newValue.ToString());
+            UpdateCycleLabel(_cameraIntroButton, FormatCameraIntroLabel(newValue), ref _cameraIntroLabel);
+            MarkVRSettingChanged("Camera Intro", newValue.ToString());
         }
 
         /// <summary>
@@ -2956,15 +2760,19 @@ for (int i = 0; i < _entries.Count; i++)
                     manager._panelOpen = false;
                     manager._vrSubmenuButtons.Clear();
                     // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
-                    
+
                     // Restore pause menu title to original text
                     manager.RestorePauseMenuTitle();
-                    
-                    // Clear all scene references when panel is not closing and timeline is not flipping
-                    if (!_isClosingPanel && !_isTimelineFlipping)
-                    {
-                        manager.ClearSceneReferences();
-                    }
+                }
+
+                // Always clear scene references on destroy (regardless of _panelOpen):
+                // a destroyed watcher means the pause-menu GameObject is gone, so
+                // cached controller/button/list references are stale even when the
+                // panel was already closed. The _isClosingPanel/_isTimelineFlipping
+                // guards above still protect the active close/flip flows.
+                if (manager != null)
+                {
+                    manager.ClearSceneReferences();
                 }
             }
         }
@@ -3478,6 +3286,21 @@ for (int i = 0; i < _entries.Count; i++)
             // re-reading .StickClick in each guard below would re-copy it.
             bool r3Pressed = VRControllers.Right.StickClick;
 
+            // Auto-close cleanup must run BEFORE the _panelOpen/_suppressBackFrames
+            // early return below: if the pause controller was destroyed while the
+            // panel was open (or during suppress frames), the early return would
+            // otherwise skip this check forever and leave _panelOpen stuck.
+            // CRITICAL FIX: Auto-close only if UIPauseMenuController is destroyed (null), NOT when disabled
+            // We now hide only the UIList, not the entire controller, so checking activeInHierarchy would cause false auto-close
+            if (_pauseMenuController == null)
+            {
+                if (manager != null && manager._panelOpen)
+                {
+                    manager.CloseVRPanel();
+                    return;
+                }
+            }
+
             // CRITICAL FIX: Block/intercept the specific native back/cancel/close/unpause caller (or InControl Cancel/Back consumption)
             // ONLY while _panelOpen || _suppressBackFrames > 0, while still allowing R3 (StickClick) to close the pause book
             // BUT allow Escape to proceed even during suppress frames
@@ -3557,15 +3380,8 @@ for (int i = 0; i < _entries.Count; i++)
                 InvalidateCache();
             }
 
-            // CRITICAL FIX: Auto-close only if UIPauseMenuController is destroyed (null), NOT when disabled
-            // We now hide only the UIList, not the entire controller, so checking activeInHierarchy would cause false auto-close
-            if (_pauseMenuController == null)
-            {
-                if (manager != null && manager._panelOpen)
-                {
-                    manager.CloseVRPanel();
-                }
-            }
+            // Null-controller auto-close is handled at the top of Update() so it
+            // is not skipped by the _panelOpen/_suppressBackFrames early return.
         }
 
         private void OnDestroy()

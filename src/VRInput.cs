@@ -349,7 +349,11 @@ namespace NSLTVR
             Vector2 rightStickForGame = r.Stick;
             float rawY = rightStickForGame.y;
             if (OwnVR.IsGameCameraYInverted()) rawY = -rawY;
-            if (Mathf.Abs(rawY) > 0.08f)
+            // Only mutate OwnVR pitch state when OwnVR is actually rendering; in standalone
+            // VRController (Unity XR) mode nothing consumes it, so writing it would only
+            // leave stale state behind. The rightStickForGame.y = 0f mute below stays
+            // unconditional so FramingCamera never fights the pitch in either path.
+            if (OwnVR.IsActive && Mathf.Abs(rawY) > 0.08f)
             {
                 // Inverted vertical orbit pitch (deg/sec)
                 float pitchDelta = rawY * Time.unscaledDeltaTime * 75f;
@@ -361,7 +365,10 @@ namespace NSLTVR
             float zoomDelta = 0f;
             if (r.Grip) zoomDelta -= Time.unscaledDeltaTime * Plugin.ZoomSpeed.Value;  // Right grip = zoom in
             if (l.Grip) zoomDelta += Time.unscaledDeltaTime * Plugin.ZoomSpeed.Value;  // Left grip = zoom out
-            if (Mathf.Abs(zoomDelta) > 0.001f)
+            // Same OwnVR-only gate as the pitch write above: grip zoom is an OwnVR camera
+            // feature, and grips are deliberately not forwarded to the gamepad, so in
+            // standalone VRController mode there is nothing to do with zoomDelta.
+            if (OwnVR.IsActive && Mathf.Abs(zoomDelta) > 0.001f)
             {
                 OwnVR.CurrentZoomDistance = Mathf.Clamp(
                     OwnVR.CurrentZoomDistance + zoomDelta,

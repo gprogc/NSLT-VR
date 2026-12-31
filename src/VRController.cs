@@ -927,7 +927,7 @@ namespace NSLTVR
                 _eyeRenders, _presentRenders, _presentLeft, _presentRight, _rig.transform.position.ToString("F2"),
                 1f / Mathf.Max(0.0001f, _smoothedFrameTime)));
             _eyeRenders = _presentRenders = _presentLeft = _presentRight = 0;
-            if (_presenters[0] != null) Plugin.Log.LogInfo(string.Format("[health] head={0}/{1} presenterL={2}/{3} presenterR={4}/{5} clear={6}/{7}",
+            if (_presenters[0] != null && _presenters[1] != null && _presentClear != null) Plugin.Log.LogInfo(string.Format("[health] head={0}/{1} presenterL={2}/{3} presenterR={4}/{5} clear={6}/{7}",
                 InputTracking.GetLocalPosition(XRNode.Head).ToString("F3"), InputTracking.GetLocalRotation(XRNode.Head).eulerAngles.ToString("F0"),
                 _presenters[0].transform.localPosition.ToString("F3"), _presenters[0].transform.localEulerAngles.ToString("F0"),
                 _presenters[1].transform.localPosition.ToString("F3"), _presenters[1].transform.localEulerAngles.ToString("F0"),

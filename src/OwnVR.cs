@@ -1277,70 +1277,9 @@ namespace NSLTVR
             if (ls != null)
             {
                 var graphics = ls.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
-                
                 foreach (var g in graphics)
                 {
-                    // Determine if this graphic is text
-                    bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
-                    
-                    // Only cache enabled state for text graphics to avoid clobbering active text
-                    // For non-text graphics, we'll handle them based on mode without caching
-                    if (isText && !_loadingScreenGraphicCache.ContainsKey(g))
-                    {
-                        _loadingScreenGraphicCache[g] = g.enabled;
-                    }
-
-                    if (mode == TransitionOverlayMode.None)
-                    {
-                        // None mode: hide all graphics
-                        g.enabled = false;
-                        g.canvasRenderer.SetAlpha(0f);
-                    }
-                    else if (mode == TransitionOverlayMode.Transparent)
-                    {
-                        // Transparent mode: keep text visible, hide non-text backing graphics
-                        if (isText)
-                        {
-                            // For text, use cached enabled state if available, otherwise enable
-                            bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                            g.enabled = cachedEnabled;
-                            g.canvasRenderer.SetAlpha(1f);
-                        }
-                        else
-                        {
-                            // Non-text: hide completely
-                            g.enabled = false;
-                            g.canvasRenderer.SetAlpha(0f);
-                        }
-                    }
-                    else // Opaque
-                    {
-                        // Opaque mode: keep text visible, keep non-text graphics visible UNLESS they are black rectangle candidates
-                        if (isText)
-                        {
-                            // For text, use cached enabled state if available
-                            bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                            g.enabled = cachedEnabled;
-                            g.canvasRenderer.SetAlpha(1f);
-                        }
-                        else
-                        {
-                            // Check if this is a black rectangle candidate (full-screen/backdrop quad with near-black color)
-                            if (IsBlackRectangleCandidate(g))
-                            {
-                                // Hide only the black rectangle candidate
-                                g.enabled = false;
-                                g.canvasRenderer.SetAlpha(0f);
-                            }
-                            else
-                            {
-                                // Keep normal card/icon graphics visible with their original alpha
-                                bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                                g.enabled = cachedEnabled;
-                                // Don't modify alpha - let it stay at whatever the game set it to
-                            }
-                        }
-                    }
+                    ApplyTransitionOverlayGraphic(g, mode, true);
                 }
             }
 
@@ -1367,52 +1306,61 @@ namespace NSLTVR
                 var overlayGraphics = _overlayCanvas.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
                 foreach (var g in overlayGraphics)
                 {
-                    bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
-                    
-                    // Only cache enabled state for text graphics
-                    if (isText && !_loadingScreenGraphicCache.ContainsKey(g))
-                    {
-                        _loadingScreenGraphicCache[g] = g.enabled;
-                    }
+                    ApplyTransitionOverlayGraphic(g, mode, false);
+                }
+            }
+        }
 
-                    if (mode == TransitionOverlayMode.Opaque)
-                    {
-                        // Opaque mode: keep text visible, keep non-text graphics visible UNLESS they are black rectangle candidates
-                        if (isText)
-                        {
-                            bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                            g.enabled = cachedEnabled;
-                            g.canvasRenderer.SetAlpha(1f);
-                        }
-                        else
-                        {
-                            // Check if this is a black rectangle candidate
-                            if (IsBlackRectangleCandidate(g))
-                            {
-                                // Hide only the black rectangle candidate
-                                g.enabled = false;
-                                g.canvasRenderer.SetAlpha(0f);
-                            }
-                            else
-                            {
-                                // Keep normal graphics visible with their original alpha
-                                bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                                g.enabled = cachedEnabled;
-                                // Don't modify alpha
-                            }
-                        }
-                    }
-                    else if (mode == TransitionOverlayMode.Transparent)
-                    {
-                        // Transparent mode: hide OverlayCanvas graphics (same as None for hub transitions)
-                        g.enabled = false;
-                        g.canvasRenderer.SetAlpha(0f);
-                    }
-                    else // None
-                    {
-                        g.enabled = false;
-                        g.canvasRenderer.SetAlpha(0f);
-                    }
+        // Shared per-graphic handling for UiLoadingScreen and OverlayCanvas.
+        // preserveTextInTransparent: UiLoadingScreen keeps text visible in
+        // Transparent mode; OverlayCanvas hides everything (same as None).
+        private static void ApplyTransitionOverlayGraphic(UnityEngine.UI.Graphic g, TransitionOverlayMode mode, bool preserveTextInTransparent)
+        {
+            bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            // Only cache enabled state for text graphics to avoid clobbering active text.
+            if (isText && !_loadingScreenGraphicCache.ContainsKey(g))
+            {
+                _loadingScreenGraphicCache[g] = g.enabled;
+            }
+
+            if (mode == TransitionOverlayMode.None)
+            {
+                g.enabled = false;
+                g.canvasRenderer.SetAlpha(0f);
+            }
+            else if (mode == TransitionOverlayMode.Transparent)
+            {
+                if (preserveTextInTransparent && isText)
+                {
+                    bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                    g.enabled = cachedEnabled;
+                    g.canvasRenderer.SetAlpha(1f);
+                }
+                else
+                {
+                    g.enabled = false;
+                    g.canvasRenderer.SetAlpha(0f);
+                }
+            }
+            else // Opaque
+            {
+                if (isText)
+                {
+                    bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                    g.enabled = cachedEnabled;
+                    g.canvasRenderer.SetAlpha(1f);
+                }
+                else if (IsBlackRectangleCandidate(g))
+                {
+                    g.enabled = false;
+                    g.canvasRenderer.SetAlpha(0f);
+                }
+                else
+                {
+                    // Keep normal graphics visible with their original alpha.
+                    bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
+                    g.enabled = cachedEnabled;
                 }
             }
         }
@@ -1907,7 +1855,19 @@ namespace NSLTVR
                         _mirrorOffset = new Vector2((1.0f - _mirrorScale.x) * 0.5f, 0.0f);
                     }
                 }
-                Graphics.Blit(_rt[0], null, _mirrorScale, _mirrorOffset);
+                // MSAA eye textures (EyeMSAA > 1) cannot be blitted straight to the screen on
+                // Unity 2017.4; resolve into a non-MSAA temporary first (same pattern as
+                // VRController.SaveRT), then blit the resolved texture to the desktop.
+                Texture mirrorSrc = _rt[0];
+                RenderTexture mirrorTmp = null;
+                if (_rt[0].antiAliasing > 1)
+                {
+                    mirrorTmp = RenderTexture.GetTemporary(_rt[0].width, _rt[0].height, 0, RenderTextureFormat.ARGB32);
+                    Graphics.Blit(_rt[0], mirrorTmp);
+                    mirrorSrc = mirrorTmp;
+                }
+                Graphics.Blit(mirrorSrc, null, _mirrorScale, _mirrorOffset);
+                if (mirrorTmp != null) RenderTexture.ReleaseTemporary(mirrorTmp);
             }
             
             GL.IssuePluginEvent(s_fnPtr, 1);
@@ -2385,6 +2345,11 @@ namespace NSLTVR
         private static volatile bool s_quitting;
         private static OwnVR s_instance;
 
+        // True only while a live OwnVR instance has successfully connected to SteamVR (InitVR).
+        // VRControllerDevice uses this to avoid mutating pitch/zoom state that nothing consumes
+        // when the standalone VRController (Unity XR) path is active instead.
+        internal static bool IsActive { get { return s_instance != null && s_instance._ok; } }
+
         internal static void BeginQuit(string why)
         {
             if (s_quitting) return;
@@ -2411,9 +2376,15 @@ namespace NSLTVR
         private void Awake()
         {
             s_instance = this;
-            
+
             // Subscribe to scene loaded event to reset playability latch
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+
+            // Global camera callbacks: MonoBehaviour OnPreCull/OnPostRender only fire on the
+            // camera's own GameObject, and OwnVR lives on the NSLTVR_OwnVR root, so the
+            // parameterless versions never ran. Mirror VRController's delegate pattern.
+            Camera.onPreCull += OnAnyPreCull;
+            Camera.onPostRender += OnAnyPostRender;
         }
         
         private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode)
@@ -2460,9 +2431,19 @@ namespace NSLTVR
         // By now no frames have been queued for a while, so the render thread is no longer inside OpenVR.
         private void OnDestroy()
         {
+            Camera.onPreCull -= OnAnyPreCull;
+            Camera.onPostRender -= OnAnyPostRender;
+            // Never leave the desktop camera suppressed if we are torn down mid-frame.
+            if (_desktopMirrored && _game3d != null)
+            {
+                _game3d.cullingMask = _origCullingMask;
+                _desktopMirrored = false;
+            }
+            if (s_instance == this) s_instance = null;
+
             // Restore character renderers on cleanup
             RestoreCharacterRenderers();
-            
+
             QuitTrace("OwnVR.OnDestroy, render thread phase=" + s_phase);
         }
 
@@ -2490,29 +2471,37 @@ namespace NSLTVR
 
         private void OnApplicationQuit() { BeginQuit("OnApplicationQuit"); }
 
-        // Temporarily disable desktop camera rendering while keeping its transform and cullingMask intact for VR cameras
-        private void OnPreCull()
+        // Temporarily disable desktop camera rendering while keeping its transform and cullingMask intact for VR cameras.
+        // Global Camera.onPreCull delegate (OwnVR is not attached to _game3d, so the MonoBehaviour
+        // message would never fire); only act for the game camera itself.
+        private void OnAnyPreCull(Camera cam)
         {
             // Only suppress desktop 3D rendering when in Mirror mode (not Spectator)
             // NEVER permanently zero _game3d.cullingMask - VR eye cameras copy it every frame
             bool shouldBeMirrored = Plugin.DesktopView.Value == DesktopViewMode.Mirror;
-            if (shouldBeMirrored && _game3d != null && !_desktopMirrored && _game3d.cullingMask != 0)
+            if (shouldBeMirrored && cam != null && cam == _game3d && !_desktopMirrored && _game3d.cullingMask != 0)
             {
                 // Save current mask before temporary suppression
                 _origCullingMask = _game3d.cullingMask;
-                // Temporarily suppress desktop 3D rendering (will be restored in OnPostRender)
+                // Temporarily suppress desktop 3D rendering (will be restored in OnAnyPostRender)
                 _game3d.cullingMask = 0;
                 _desktopMirrored = true;
             }
         }
 
-        private void OnPostRender()
+        private void OnAnyPostRender(Camera cam)
         {
             // Always restore culling mask after VR rendering, regardless of mode
             // This ensures _game3d.cullingMask is never permanently zeroed
-            if (_desktopMirrored && _game3d != null)
+            if (_desktopMirrored && cam != null && cam == _game3d)
             {
                 _game3d.cullingMask = _origCullingMask;
+                _desktopMirrored = false;
+            }
+            else if (_desktopMirrored && _game3d == null)
+            {
+                // _game3d was destroyed before post-render; clear the flag so a stale
+                // suppression state cannot leak into the next camera assignment.
                 _desktopMirrored = false;
             }
         }
