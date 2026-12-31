@@ -39,15 +39,23 @@ namespace NSLTVR
             Graphics.Blit(src, _grab);
             Graphics.Blit(src, _small);   // quarter size, bilinear: stands in for the game's blurred/downsampled copies
 
-            // Do not cache/skip these across frames: OwnVR restores the desktop
-            // camera's globals after both eyes render, and the other eye overwrites
-            // them between passes, so a per-instance "already set" flag would leave
-            // the transparent pass reading the wrong eye's (or desktop's) texture.
-            Shader.SetGlobalTexture("_PlayfulGrabTexture", _grab);
-            Shader.SetGlobalTexture("_DownsampleScene", _small);
-            Shader.SetGlobalTexture("_BlurredScene", _small);
+            // Skip a SetGlobalTexture only when the live global already holds
+            // this eye's texture. No cached flag: OwnVR restores the desktop
+            // camera's globals after both eyes render and the other eye
+            // overwrites them between passes, so a per-instance "already set"
+            // flag would leave the transparent pass reading the wrong eye's
+            // (or desktop's) texture. Reading the live global each pass keeps
+            // the per-eye semantics exact while avoiding redundant binds when
+            // the same eye renders twice in a row (e.g. a re-rendered frame).
+            if (Shader.GetGlobalTexture("_PlayfulGrabTexture") != _grab)
+                Shader.SetGlobalTexture("_PlayfulGrabTexture", _grab);
+            if (Shader.GetGlobalTexture("_DownsampleScene") != _small)
+                Shader.SetGlobalTexture("_DownsampleScene", _small);
+            if (Shader.GetGlobalTexture("_BlurredScene") != _small)
+                Shader.SetGlobalTexture("_BlurredScene", _small);
             var depth = Shader.GetGlobalTexture("_CameraDepthTexture");
-            if (depth != null) Shader.SetGlobalTexture("_PlayfulDepthTexture", depth);
+            if (depth != null && Shader.GetGlobalTexture("_PlayfulDepthTexture") != depth)
+                Shader.SetGlobalTexture("_PlayfulDepthTexture", depth);
             if (Logs < 2 && depth != null)
             {
                 Logs++;

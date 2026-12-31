@@ -606,9 +606,12 @@ namespace NSLTVR
 
         private void Update()
         {
-            QualitySettings.vSyncCount = 0;
-            Application.targetFrameRate = -1;
-            Application.runInBackground = true;
+            // Only write when the value differs: these setters are not free
+            // (vSync/targetFrameRate reconfigure the render loop) and the
+            // game may reset them, so re-asserting every frame is wasteful.
+            if (QualitySettings.vSyncCount != 0) QualitySettings.vSyncCount = 0;
+            if (Application.targetFrameRate != -1) Application.targetFrameRate = -1;
+            if (!Application.runInBackground) Application.runInBackground = true;
             TryDeferredInit();
             if (!_ok) return;
             System.Threading.Interlocked.Exchange(ref s_beat, System.Diagnostics.Stopwatch.GetTimestamp());
@@ -636,12 +639,6 @@ namespace NSLTVR
                         if (c.name.StartsWith("NSLTVR_") || c.targetTexture != null || (c.cullingMask & 1) == 0) continue;
                         if (best == null || c.depth > best.depth) best = c;
                     }
-                }
-                if (best != null && best != _game3d)
-                {
-                    var sb = new System.Text.StringBuilder();
-                    foreach (var comp in best.GetComponents<Component>()) sb.Append(comp.GetType().FullName).Append(' ');
-                    // Plugin.Log.LogInfo("OWNVR game camera: " + best.name + " depthTex=" + best.depthTextureMode + " path=" + best.actualRenderingPath + " components: " + sb);
                 }
                 if (best != null && best != _game3d)
                 {
@@ -1253,21 +1250,26 @@ namespace NSLTVR
 
         private static Dictionary<UnityEngine.UI.Graphic, bool> _loadingScreenGraphicCache = new Dictionary<UnityEngine.UI.Graphic, bool>();
         private static Canvas _overlayCanvas;
+        private static float _nextOverlayCanvasScan;
 
         private static void UpdateLoadingScreenBackground(TransitionOverlayMode mode)
         {
-            // Prune destroyed/null entries from cache to prevent memory leaks
-            var keysToRemove = new List<UnityEngine.UI.Graphic>();
+            // Prune destroyed/null entries from cache to prevent memory leaks.
+            // Two passes: the common case (no nulls) allocates nothing; only
+            // allocate the removal list when a destroyed entry actually exists.
+            bool hasNull = false;
             foreach (var kvp in _loadingScreenGraphicCache)
             {
-                if (kvp.Key == null)
-                {
-                    keysToRemove.Add(kvp.Key);
-                }
+                if (kvp.Key == null) { hasNull = true; break; }
             }
-            foreach (var key in keysToRemove)
+            if (hasNull)
             {
-                _loadingScreenGraphicCache.Remove(key);
+                var keysToRemove = new List<UnityEngine.UI.Graphic>();
+                foreach (var kvp in _loadingScreenGraphicCache)
+                {
+                    if (kvp.Key == null) keysToRemove.Add(kvp.Key);
+                }
+                foreach (var key in keysToRemove) _loadingScreenGraphicCache.Remove(key);
             }
             
             // Process UiLoadingScreen
@@ -1342,9 +1344,13 @@ namespace NSLTVR
                 }
             }
 
-            // Process OverlayCanvas (hub level-transition canvas)
-            if (_overlayCanvas == null)
+            // Process OverlayCanvas (hub level-transition canvas). Throttle the
+            // FindObjectsOfType<Canvas>() discovery scan: re-scanning every frame
+            // while the canvas is absent is pure overhead, and a 0.5 s retry
+            // still finds it promptly when it appears.
+            if (_overlayCanvas == null && Time.realtimeSinceStartup >= _nextOverlayCanvasScan)
             {
+                _nextOverlayCanvasScan = Time.realtimeSinceStartup + 0.5f;
                 var canvases = UnityEngine.Object.FindObjectsOfType<Canvas>();
                 foreach (var cv in canvases)
                 {
@@ -1468,6 +1474,16 @@ namespace NSLTVR
         private void UpdateLoadingOverlay(Vector3 headPos, Quaternion headRot)
         {
             var mode = Plugin.TransitionOverlay.Value;
+            // Idle fast path: None mode, no loading screen, SteamVR overlay
+            // already hidden, and OverlayCanvas not yet discovered. The only
+            // remaining work would be the throttled OverlayCanvas discovery
+            // scan, so skip the cache prune / Instance lookup entirely until
+            // the next discovery attempt is due. When _overlayCanvas is known
+            // (or a loading screen is up) fall through: its graphics must be
+            // re-hidden every frame, exactly as before.
+            if (mode == TransitionOverlayMode.None && !_overlayShown && !LoadingScreenUp()
+                && _overlayCanvas == null && Time.realtimeSinceStartup < _nextOverlayCanvasScan)
+                return;
             UpdateLoadingScreenBackground(mode);
             
             if (s_overlay == 0 || OpenVR.Overlay == null) return;
@@ -1691,6 +1707,9 @@ namespace NSLTVR
                     }
                     _grabPassSet.Clear();
                     for (int i = 0; i < _grabPass.Count; i++) _grabPassSet.Add(_grabPass[i].GetInstanceID());
+                    // The scan is throttled to 2 s, so the FindObjectsOfType
+                    // array allocation is amortized; the dedupe set and the
+                    // hide/restore lists are reused across calls.
                     foreach (var r in FindObjectsOfType<Renderer>())
                     {
                         if (r == null || _grabPassSet.Contains(r.GetInstanceID())) continue;
@@ -1699,7 +1718,12 @@ namespace NSLTVR
                         {
                             _grabPass.Add(r);
                             _grabPassSet.Add(r.GetInstanceID());
-                            Note(r, "hiding screen-grab effect '" + r.name + "' (" + m.shader.name + ") in VR");
+                            // Build the log string only for first-time hits:
+                            // Note() logs once per instance ID, so the
+                            // concatenation would otherwise allocate on
+                            // every 2 s rescan of an already-logged effect.
+                            if (!_logged.Contains(r.GetInstanceID()))
+                                Note(r, "hiding screen-grab effect '" + r.name + "' (" + m.shader.name + ") in VR");
                         }
                     }
                 }
@@ -2412,6 +2436,7 @@ namespace NSLTVR
             _overlayShown = false;
             _loadingScreenGraphicCache.Clear();
             _overlayCanvas = null;
+            _nextOverlayCanvasScan = 0f;
             _grabPass.Clear();
             _grabPassHidden.Clear();
             _grabPassSet.Clear();
