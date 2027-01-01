@@ -563,18 +563,38 @@ namespace NSLTVR
                 return;
             }
             if (s_quitting) { if (s_lateEvents++ < 5) QuitTrace("render event after quit"); return; }
-            if (id == 3)
+            if ((id & 3) == 3)
             {
+                // Render-thread upload: record the SetOverlayTexture result
+                // so the main thread can gate _overlayShown on a real upload
+                // instead of trusting ShowOverlay alone. The eventId carries
+                // the pointer generation as (serial << 2) | 3; a stale event
+                // for an older s_uiTexPtr is dropped without touching the
+                // uploaded marker, so it cannot mark a new pointer as
+                // uploaded. A failed upload leaves the marker unchanged
+                // (still 0 for the current generation) and the panel stays
+                // visible.
+                int serial = id >> 2;
+                if (serial != s_uiTexSerial)
+                {
+                    // Stale generation: the main thread has already
+                    // published a newer pointer (or destroyed the overlay).
+                    // Do not upload the pointer we see here -- it may
+                    // belong to the old generation -- and do not record
+                    // success for the current one.
+                    return;
+                }
                 try
                 {
                     if (s_overlay != 0 && OpenVR.Overlay != null && s_uiTexPtr != IntPtr.Zero)
                     {
                         // Match Unity's active color space to prevent color artifacts
                         var ot = new Texture_t { handle = s_uiTexPtr, eType = ETextureType.DirectX, eColorSpace = EColorSpace.Auto };
-                        OpenVR.Overlay.SetOverlayTexture(s_overlay, ref ot);
+                        if (OpenVR.Overlay.SetOverlayTexture(s_overlay, ref ot) == EVROverlayError.None)
+                            s_overlayUploadedSerial = serial;
                     }
                 }
-                catch (Exception) { }
+                catch (Exception) { /* leave s_overlayUploadedSerial unchanged */ }
                 return;
             }
             try
@@ -780,6 +800,11 @@ namespace NSLTVR
             UpdateHubName();
             UpdateStatusHud();
             KeepUiCamerasOnPanel();
+            // Pre-render: apply TransitionOverlayMode to the loading-screen
+            // graphics before Unity's camera pass renders the UI cameras
+            // into _uiTex (RenderFrame runs after WaitForEndOfFrame, i.e.
+            // after that pass, so mutating there lags _uiTex by a frame).
+            ApplyTransitionOverlayGraphics();
             if (t >= _nextShot && t < Plugin.HeadsetScreenshotMinutes.Value * 60f) { _nextShot = t + 10f; Shot("auto"); }
             if (t >= _nextLog)
             {
@@ -1219,8 +1244,55 @@ namespace NSLTVR
         // carrying it ever reached the headset. A SteamVR overlay keeps showing the panel image on its own while the
         // game is frozen. Shown only while the game's loading screen is up.
         private static ulong s_overlay;
-        private static IntPtr s_uiTexPtr;
+        // Volatile so the render thread (OnRenderEvent) never reads a stale
+        // cached pointer after the main thread publishes a new one.
+        private static volatile IntPtr s_uiTexPtr;
         private bool _overlayShown;
+        // Generation/serial for s_uiTexPtr. Incremented (main thread only)
+        // on every pointer change, including create/destroy, so a stale
+        // render-thread upload issued for an older pointer can never be
+        // mistaken for an upload of the current pointer. The serial is
+        // carried in the GL.IssuePluginEvent eventId as (serial << 2) | 3
+        // (serial <= 0x1FFFFFFF keeps the ID a positive 32-bit int) and
+        // validated against this value on the render thread before any
+        // success is recorded. _overlayShown alone only proves ShowOverlay
+        // succeeded; the texture upload is asynchronous and can fail
+        // independently, so PlacePanel must not hide _panel until an
+        // upload has actually succeeded for the current generation.
+        private static volatile int s_uiTexSerial;
+        // Generation for which SetOverlayTexture last succeeded, written
+        // only by the render thread (OnRenderEvent) and cleared by the
+        // main thread when the generation advances or the overlay is not
+        // wanted. 0 means "no successful upload for the current pointer".
+        // A stale render-thread write of an old serial is harmless: the
+        // main thread only trusts it when it equals s_uiTexSerial.
+        private static volatile int s_overlayUploadedSerial;
+        // Returns true only if a render-thread upload succeeded for the
+        // generation that is current right now. The two volatile reads
+        // are not atomic as a pair, but any interleaving with a
+        // generation advance fails closed (returns false) because the
+        // recorded serial then differs from the current one.
+        private static bool OverlayTextureUploadedForCurrentPointer()
+        {
+            int uploaded = s_overlayUploadedSerial;
+            return uploaded != 0 && uploaded == s_uiTexSerial;
+        }
+        // Main thread only. Advances the pointer generation and clears
+        // the uploaded marker. Callers publish the new s_uiTexPtr after
+        // this returns, so a render thread that reads the serial before
+        // the pointer sees a generation mismatch and discards its event
+        // instead of uploading a pointer from the wrong generation.
+        private static void AdvanceUiTexSerial()
+        {
+            int next = s_uiTexSerial + 1;
+            if (next > 0x1FFFFFFF) next = 1; // wrap: (serial << 2) | 3 must stay positive
+            s_uiTexSerial = next;
+            s_overlayUploadedSerial = 0;
+        }
+        // Time.frameCount of the last ApplyTransitionOverlayGraphics() call,
+        // so the pre-render Update() hook and the RenderFrame safety net do
+        // not both mutate the loading-screen graphics in one frame.
+        private int _transitionGraphicsFrame = -1;
         // Guards against a second CreateLoadingOverlay() leaking the first
         // handle (InitVR is the only caller today, but a re-entry would
         // otherwise orphan the previous overlay in SteamVR).
@@ -1249,6 +1321,7 @@ namespace NSLTVR
                 var b = new VRTextureBounds_t { uMin = 0f, uMax = 1f, vMin = 1f, vMax = 0f };   // Unity textures are bottom-up
                 OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
                 OpenVR.Overlay.SetOverlayAlpha(s_overlay, 1f);
+                AdvanceUiTexSerial();
                 s_uiTexPtr = _uiTex.GetNativeTexturePtr();
                 if (IsWine)
                 {
@@ -1275,7 +1348,7 @@ namespace NSLTVR
         // was ever created, when OpenVR.Overlay is null, or repeatedly.
         private static void DestroyLoadingOverlay()
         {
-            if (s_overlay == 0) { s_overlayCreated = false; s_uiTexPtr = IntPtr.Zero; return; }
+            if (s_overlay == 0) { s_overlayCreated = false; AdvanceUiTexSerial(); s_uiTexPtr = IntPtr.Zero; return; }
             s_overlayDestroying = true;
             s_rawArmed = false;
             try
@@ -1289,6 +1362,7 @@ namespace NSLTVR
             finally
             {
                 s_overlay = 0;
+                AdvanceUiTexSerial();
                 s_uiTexPtr = IntPtr.Zero;
                 s_overlayCreated = false;
                 s_rawVisible = false;
@@ -1304,16 +1378,27 @@ namespace NSLTVR
         // the overlay handle alive; only teardown destroys it.
         private static void ClearTransitionOverlayCaches()
         {
-            _loadingScreenGraphicCache.Clear();
+            // Preserve _loadingScreenGraphicCache (per-Graphic baselines):
+            // the loading screen is a persistent object, so its graphics
+            // survive scene loads. Clearing the baselines forced
+            // ApplyTransitionOverlayGraphic to re-capture them from the
+            // already-mutated state (disabled / alpha 0 under None), which
+            // made Opaque/Transparent restore to invisible and blanked
+            // short transitions. Destroyed entries are pruned by the
+            // null-check in UpdateLoadingScreenBackground.
             _overlayCanvas = null;
             _nextOverlayCanvasScan = 0f;
             _loadingScreenGraphics.Root = null;
             _loadingScreenGraphics.Graphics.Clear();
             _loadingScreenGraphics.ChildCount = -1;
+            _loadingScreenGraphics.DescendantCount = -1;
+            _loadingScreenGraphics.ActiveDescendantCount = -1;
             _loadingScreenGraphics.NextRefresh = 0f;
             _overlayCanvasGraphics.Root = null;
             _overlayCanvasGraphics.Graphics.Clear();
             _overlayCanvasGraphics.ChildCount = -1;
+            _overlayCanvasGraphics.DescendantCount = -1;
+            _overlayCanvasGraphics.ActiveDescendantCount = -1;
             _overlayCanvasGraphics.NextRefresh = 0f;
         }
 
@@ -1323,7 +1408,7 @@ namespace NSLTVR
             return ls != null && ls.gameObject.activeInHierarchy;
         }
 
-        private static Dictionary<UnityEngine.UI.Graphic, bool> _loadingScreenGraphicCache = new Dictionary<UnityEngine.UI.Graphic, bool>();
+        private static Dictionary<UnityEngine.UI.Graphic, GraphicBaseline> _loadingScreenGraphicCache = new Dictionary<UnityEngine.UI.Graphic, GraphicBaseline>();
         private static Canvas _overlayCanvas;
         private static float _nextOverlayCanvasScan;
 
@@ -1332,11 +1417,26 @@ namespace NSLTVR
         // (and walks the hierarchy) even when nothing changed; refresh only
         // when the root changes, its direct child count changes, a cached
         // graphic is destroyed, or the throttle interval elapses.
+        // Per-Graphic baseline captured before any TransitionOverlayMode
+        // mutation: original enabled state and initial canvasRenderer alpha.
+        private sealed class GraphicBaseline
+        {
+            public bool Enabled;
+            public float Alpha;
+        }
+
         private sealed class GraphicCache
         {
             public Component Root;
             public readonly List<UnityEngine.UI.Graphic> Graphics = new List<UnityEngine.UI.Graphic>();
             public int ChildCount = -1;
+            // Hierarchy fingerprint: descendant transform count and how many
+            // of those are activeInHierarchy (plus the root's own active
+            // state). Direct ChildCount alone misses descendant add/remove
+            // and any active toggle below the root.
+            public int DescendantCount = -1;
+            public int ActiveDescendantCount = -1;
+            public bool RootActive;
             public float NextRefresh;
         }
         private static readonly GraphicCache _loadingScreenGraphics = new GraphicCache();
@@ -1378,6 +1478,8 @@ namespace NSLTVR
                 _loadingScreenGraphics.Root = null;
                 _loadingScreenGraphics.Graphics.Clear();
                 _loadingScreenGraphics.ChildCount = -1;
+                _loadingScreenGraphics.DescendantCount = -1;
+                _loadingScreenGraphics.ActiveDescendantCount = -1;
             }
 
             // Process OverlayCanvas (hub level-transition canvas). Throttle the
@@ -1415,20 +1517,40 @@ namespace NSLTVR
                 _overlayCanvasGraphics.Root = null;
                 _overlayCanvasGraphics.Graphics.Clear();
                 _overlayCanvasGraphics.ChildCount = -1;
+                _overlayCanvasGraphics.DescendantCount = -1;
+                _overlayCanvasGraphics.ActiveDescendantCount = -1;
                 _overlayCanvasGraphics.NextRefresh = 0f;
             }
         }
 
         // Refreshes a cached GetComponentsInChildren<Graphic>(true) list only
-        // when the root changed, its direct child count changed, a cached
-        // graphic was destroyed, or GraphicCacheTTL elapsed. The scan itself
+        // when the root changed, its direct child count changed, the
+        // descendant/active hierarchy fingerprint changed, a cached graphic
+        // was destroyed, or GraphicCacheTTL elapsed. The scan itself
         // reuses the cached list (Clear + AddRange) instead of allocating a
         // fresh array-backed list every frame.
         private static void RefreshGraphicCache(GraphicCache cache, Component root)
         {
             if (root == null) return;
+            // Cheap hierarchy fingerprint: walk descendants once per call
+            // (not per frame when fresh) to catch child/active changes that
+            // direct ChildCount misses. GetComponentsInChildren(true) below
+            // already walks the hierarchy on refresh, so this only adds a
+            // second walk on the TTL/stale path.
+            int descendantCount = 0;
+            int activeDescendantCount = 0;
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == root.transform) continue;
+                descendantCount++;
+                if (t.gameObject.activeInHierarchy) activeDescendantCount++;
+            }
+            bool rootActive = root.gameObject.activeInHierarchy;
             bool stale = !ReferenceEquals(cache.Root, root)
                 || cache.ChildCount != root.transform.childCount
+                || cache.DescendantCount != descendantCount
+                || cache.ActiveDescendantCount != activeDescendantCount
+                || cache.RootActive != rootActive
                 || Time.realtimeSinceStartup >= cache.NextRefresh;
             if (!stale)
             {
@@ -1441,6 +1563,9 @@ namespace NSLTVR
 
             cache.Root = root;
             cache.ChildCount = root.transform.childCount;
+            cache.DescendantCount = descendantCount;
+            cache.ActiveDescendantCount = activeDescendantCount;
+            cache.RootActive = rootActive;
             cache.NextRefresh = Time.realtimeSinceStartup + GraphicCacheTTL;
             cache.Graphics.Clear();
             cache.Graphics.AddRange(root.GetComponentsInChildren<UnityEngine.UI.Graphic>(true));
@@ -1453,10 +1578,14 @@ namespace NSLTVR
         {
             bool isText = g is UnityEngine.UI.Text || g.GetType().Name.IndexOf("Text", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            // Only cache enabled state for text graphics to avoid clobbering active text.
-            if (isText && !_loadingScreenGraphicCache.ContainsKey(g))
+            // Capture baseline (enabled + initial alpha) for every graphic
+            // before any mode mutation, so Opaque can restore both.
+            if (!_loadingScreenGraphicCache.ContainsKey(g))
             {
-                _loadingScreenGraphicCache[g] = g.enabled;
+                float initialAlpha;
+                try { initialAlpha = g.canvasRenderer.GetAlpha(); }
+                catch { try { initialAlpha = g.color.a; } catch { initialAlpha = 1f; } }
+                _loadingScreenGraphicCache[g] = new GraphicBaseline { Enabled = g.enabled, Alpha = initialAlpha };
             }
 
             if (mode == TransitionOverlayMode.None)
@@ -1468,9 +1597,9 @@ namespace NSLTVR
             {
                 if (preserveTextInTransparent && isText)
                 {
-                    bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                    g.enabled = cachedEnabled;
-                    g.canvasRenderer.SetAlpha(1f);
+                    var baseline = _loadingScreenGraphicCache[g];
+                    g.enabled = baseline.Enabled;
+                    g.canvasRenderer.SetAlpha(baseline.Alpha);
                 }
                 else
                 {
@@ -1482,11 +1611,11 @@ namespace NSLTVR
             {
                 if (isText)
                 {
-                    bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                    g.enabled = cachedEnabled;
-                    g.canvasRenderer.SetAlpha(1f);
+                    var baseline = _loadingScreenGraphicCache[g];
+                    g.enabled = baseline.Enabled;
+                    g.canvasRenderer.SetAlpha(baseline.Alpha);
                 }
-                else if (IsBlackRectangleCandidate(g))
+                else if (Plugin.SuppressBlackRectanglesInOpaque.Value && IsBlackRectangleCandidate(g))
                 {
                     g.enabled = false;
                     g.canvasRenderer.SetAlpha(0f);
@@ -1494,8 +1623,9 @@ namespace NSLTVR
                 else
                 {
                     // Keep normal graphics visible with their original alpha.
-                    bool cachedEnabled = _loadingScreenGraphicCache.ContainsKey(g) ? _loadingScreenGraphicCache[g] : true;
-                    g.enabled = cachedEnabled;
+                    var baseline = _loadingScreenGraphicCache[g];
+                    g.enabled = baseline.Enabled;
+                    g.canvasRenderer.SetAlpha(baseline.Alpha);
                 }
             }
         }
@@ -1554,6 +1684,22 @@ namespace NSLTVR
             return isLargeQuad && hasScreenName;
         }
 
+        // Applies the current TransitionOverlayMode to the loading-screen
+        // graphics. Called from Update() (pre-render) so _uiTex reflects
+        // the mode on the same frame; UpdateLoadingOverlay() calls it again
+        // as a safety net, but the frame-count guard makes the second call
+        // a no-op. Uses the same idle fast path as UpdateLoadingOverlay.
+        private void ApplyTransitionOverlayGraphics()
+        {
+            if (Time.frameCount == _transitionGraphicsFrame) return;
+            var mode = Plugin.TransitionOverlay.Value;
+            if (mode == TransitionOverlayMode.None && !_overlayShown && !LoadingScreenUp()
+                && _overlayCanvas == null && Time.realtimeSinceStartup < _nextOverlayCanvasScan)
+                return;
+            _transitionGraphicsFrame = Time.frameCount;
+            UpdateLoadingScreenBackground(mode);
+        }
+
         private void UpdateLoadingOverlay(Vector3 headPos, Quaternion headRot)
         {
             var mode = Plugin.TransitionOverlay.Value;
@@ -1567,8 +1713,10 @@ namespace NSLTVR
             if (mode == TransitionOverlayMode.None && !_overlayShown && !LoadingScreenUp()
                 && _overlayCanvas == null && Time.realtimeSinceStartup < _nextOverlayCanvasScan)
                 return;
-            UpdateLoadingScreenBackground(mode);
-            
+            // Safety net: Update() already applied the graphics pre-render
+            // this frame; the frame guard makes this a no-op then.
+            ApplyTransitionOverlayGraphics();
+
             if (s_overlay == 0 || OpenVR.Overlay == null) return;
             
             if (mode == TransitionOverlayMode.None)
@@ -1581,10 +1729,13 @@ namespace NSLTVR
                 return;
             }
             
-            // Refresh texture pointer before showing/updating overlay to prevent color artifacts
+            // Refresh texture pointer before showing/updating overlay to prevent color artifacts.
+            // A changed pointer invalidates any previous upload: the render
+            // thread must re-upload before _overlayShown may be trusted.
             if (s_overlay != 0 && _uiTex != null)
             {
-                s_uiTexPtr = _uiTex.GetNativeTexturePtr();
+                IntPtr ptr = _uiTex.GetNativeTexturePtr();
+                if (ptr != s_uiTexPtr) { AdvanceUiTexSerial(); s_uiTexPtr = ptr; }
             }
             
             bool want = LoadingScreenUp();
@@ -1599,10 +1750,20 @@ namespace NSLTVR
                 OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
                 
                 var se = OpenVR.Overlay.ShowOverlay(s_overlay);
-                _overlayShown = (se == EVROverlayError.None);
+                // Only trust _overlayShown once the texture upload has
+                // actually succeeded (render thread, event 3). ShowOverlay
+                // alone does not prove the overlay carries a valid image;
+                // until then PlacePanel keeps _panel visible. The upload
+                // event is issued below on this same call, so a successful
+                // upload flips the flag on the next frame.
+                _overlayShown = se == EVROverlayError.None && OverlayTextureUploadedForCurrentPointer();
                 if (se != EVROverlayError.None)
                 {
                     Plugin.Log.LogWarning("OWNVR ShowOverlay failed: " + se);
+                }
+                else if (!OverlayTextureUploadedForCurrentPointer())
+                {
+                    Plugin.Log.LogInfo("OWNVR loading overlay shown, awaiting texture upload");
                 }
                 else
                 {
@@ -1615,7 +1776,16 @@ namespace NSLTVR
                 _overlayShown = false;
                 Plugin.Log.LogInfo("OWNVR loading overlay hidden");
             }
-            if (_overlayShown && s_uiTexPtr != IntPtr.Zero) GL.IssuePluginEvent(s_fnPtr, 3);   // refresh the overlay image (render thread)
+            // Upload (or refresh) the overlay image on the render thread
+            // whenever the overlay is wanted and the pointer is valid, even
+            // before _overlayShown flips true: the upload itself is what
+            // makes _overlayShown trustworthy. The event is idempotent.
+            // Encode the current pointer generation in the eventId as
+            // (serial << 2) | 3 so the render thread can reject stale
+            // uploads for older pointers. Serial is capped at
+            // 0x1FFFFFFF, keeping the ID a positive 32-bit int.
+            if (want && s_uiTexPtr != IntPtr.Zero) GL.IssuePluginEvent(s_fnPtr, (s_uiTexSerial << 2) | 3);
+            else if (!want) s_overlayUploadedSerial = 0;
         }
 
         private static void PlaceOverlay(Vector3 headPos, Quaternion headRot)
@@ -1664,9 +1834,17 @@ namespace NSLTVR
                 try
                 {
                     if (s_quitting || s_overlayDestroying || s_overlay == 0) continue;
-                    OpenVR.Overlay.ShowOverlay(s_overlay);
-                    s_rawVisible = true;
-                    s_freezeShows++;
+                    // Only mark visible when ShowOverlay actually succeeded;
+                    // otherwise the watchdog would believe the overlay is
+                    // up and stop retrying while the headset stays black.
+                    // NOTE: Wine/Proton ShowOverlay timing cannot be
+                    // verified statically — this only trusts the return
+                    // value, not that the overlay is composited.
+                    if (OpenVR.Overlay.ShowOverlay(s_overlay) == EVROverlayError.None)
+                    {
+                        s_rawVisible = true;
+                        s_freezeShows++;
+                    }
                 }
                 catch (Exception) { }
             }
@@ -1734,7 +1912,14 @@ namespace NSLTVR
         private float _nextRawAt;
         private bool _rawErrLogged;
 
-        // Returns true when a picture was uploaded.
+        // Returns true when a picture was uploaded. UNVERIFIABLE STATICALLY
+        // (Wine/Proton only): this returns false both when throttled
+        // (not yet due) and when SetOverlayRaw fails, so callers cannot
+        // distinguish "not yet due" from "upload failed" and s_rawArmed
+        // is only ever set true on success, never cleared on failure.
+        // Also, SetOverlayRaw returning None under Proton does not
+        // guarantee the overlay is actually composited (DXVK/vrclient
+        // path) — that can only be confirmed by running under Proton.
         private bool RefreshOverlayRaw(float interval)
         {
             if (Time.realtimeSinceStartup < _nextRawAt || _uiTex == null) return false;
@@ -2446,9 +2631,14 @@ namespace NSLTVR
             _panel.transform.localScale = new Vector3(w, w * UiH / UiW, 1f);
             var rend = _panel.GetComponent<Renderer>();
             // Only hide panel when: (overlay is shown AND mode != None) OR (mode == None AND loading screen is up)
-            // This prevents a failed overlay from leaving a blind black screen
+            // This prevents a failed overlay from leaving a blind black screen.
+            // _overlayShown alone only proves ShowOverlay succeeded; the
+            // texture upload is asynchronous, so also require
+            // OverlayTextureUploadedForCurrentPointer() (set on the render
+            // thread from the SetOverlayTexture return value, for the
+            // current pointer generation) before hiding _panel.
             var currentMode = Plugin.TransitionOverlay.Value;
-            bool hideForOverlay = _overlayShown && currentMode != TransitionOverlayMode.None;
+            bool hideForOverlay = _overlayShown && OverlayTextureUploadedForCurrentPointer() && currentMode != TransitionOverlayMode.None;
             bool hideForTransition = currentMode == TransitionOverlayMode.None && LoadingScreenUp();
             bool panelOn = !hideForOverlay && !hideForTransition;
             if (_panel.activeSelf != panelOn) _panel.SetActive(panelOn);
@@ -2707,6 +2897,7 @@ namespace NSLTVR
             _logged.Clear();
             _seenCams.Clear();
             _seenCanvases.Clear();
+            _loadingScreenGraphicCache.Clear();
             ClearTransitionOverlayCaches();
         }
 
@@ -2737,12 +2928,21 @@ namespace NSLTVR
             RestoreCharacterRenderers();
             
             // Hide overlay and clear caches on scene load (handle stays
-            // alive across scenes; only teardown destroys it).
-            if (s_overlay != 0 && OpenVR.Overlay != null)
+            // alive across scenes; only teardown destroys it). Only hide
+            // when the loading screen is not up: short transitions fire
+            // OnSceneLoaded while the overlay is still the only thing the
+            // user sees, and an unconditional HideOverlay here blanks the
+            // headset until the next UpdateLoadingOverlay pass re-shows
+            // it. When the loading screen is up, UpdateLoadingOverlay
+            // reconciles show/hide every RenderFrame anyway.
+            if (!LoadingScreenUp())
             {
-                OpenVR.Overlay.HideOverlay(s_overlay);
+                if (s_overlay != 0 && OpenVR.Overlay != null)
+                {
+                    OpenVR.Overlay.HideOverlay(s_overlay);
+                }
+                _overlayShown = false;
             }
-            _overlayShown = false;
             ClearTransitionOverlayCaches();
             _grabPass.Clear();
             _grabPassHidden.Clear();
