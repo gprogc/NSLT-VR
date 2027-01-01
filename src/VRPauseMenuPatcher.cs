@@ -135,10 +135,84 @@ namespace NSLTVR
         private class HeaderInfo
         {
             public TMPro.TMP_Text tmpText;
+            public Text uiText;
             public string originalText;
             public List<Component> iLocComponents = new List<Component>();
         }
         private List<HeaderInfo> _collectedHeaders = new List<HeaderInfo>();
+
+        // Hierarchy guard: header / I2.Loc mutation must only ever touch objects
+        // inside the active pause menu. A transform is in scope only if it is
+        // under pauseMenuController.transform.root or under the
+        // UI/UIPawsMenu/Visual/Book subtree resolved from that root. Fails
+        // closed (false) when the controller/root is unavailable, so a stale
+        // or scene-wide search can never mutate unrelated UI.
+        private static bool IsTransformInPauseMenuHierarchy(Transform t, Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
+        {
+            if (t == null || pauseMenuController == null || pauseMenuController.transform == null) return false;
+            Transform root = pauseMenuController.transform.root;
+            if (root == null) return false;
+            Transform cursor = t;
+            while (cursor != null)
+            {
+                if (cursor == root) return true;
+                cursor = cursor.parent;
+            }
+            Transform book = root.Find("UI/UIPawsMenu/Visual/Book");
+            if (book == null) return false;
+            cursor = t;
+            while (cursor != null)
+            {
+                if (cursor == book) return true;
+                cursor = cursor.parent;
+            }
+            return false;
+        }
+
+        private static bool IsComponentInPauseMenuHierarchy(Component comp, Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
+        {
+            if (comp == null || comp.transform == null) return false;
+            return IsTransformInPauseMenuHierarchy(comp.transform, pauseMenuController);
+        }
+
+        // Collects I2.Loc components on the header's own GameObject only
+        // (no GetComponentsInChildren walk, which could escape the header).
+        private static void CollectHeaderILocComponents(HeaderInfo header, Component textComponent)
+        {
+            if (header == null || textComponent == null || textComponent.gameObject == null) return;
+            Component[] comps = textComponent.gameObject.GetComponents<Component>();
+            if (comps == null) return;
+            for (int i = 0; i < comps.Length; i++)
+            {
+                Component comp = comps[i];
+                if (comp == null) continue;
+                string fullName = comp.GetType().FullName;
+                if (fullName != null && fullName.StartsWith("I2.Loc", StringComparison.Ordinal))
+                {
+                    header.iLocComponents.Add(comp);
+                }
+            }
+        }
+
+        private static void DisableHeaderILocComponents(HeaderInfo header)
+        {
+            if (header == null || header.iLocComponents == null) return;
+            for (int i = 0; i < header.iLocComponents.Count; i++)
+            {
+                Behaviour behaviour = header.iLocComponents[i] as Behaviour;
+                if (behaviour != null) behaviour.enabled = false;
+            }
+        }
+
+        private static void ReEnableHeaderILocComponents(HeaderInfo header)
+        {
+            if (header == null || header.iLocComponents == null) return;
+            for (int i = 0; i < header.iLocComponents.Count; i++)
+            {
+                Behaviour behaviour = header.iLocComponents[i] as Behaviour;
+                if (behaviour != null) behaviour.enabled = true;
+            }
+        }
         
         // Cached UIList reference for performance
         private UIList _cachedUIList;
@@ -491,6 +565,14 @@ namespace NSLTVR
         internal void ClearSceneReferences()
         {
             _isTearingDown = true;
+            // Teardown can bypass CloseVRPanel()/DecrementSuppressBackFrames(), so
+            // never leave _suppressBackFrames stranded > 0 when the pause
+            // controller stops updating (it would block PlayableDirector.Play
+            // and other back-action handling indefinitely).
+            _suppressBackFrames = 0;
+            // Never leave the timeline-flip guard stuck true if teardown stops
+            // ClearTimelineFlipFlagAfterDelay before it can clear the flag.
+            _isTimelineFlipping = false;
             StopTrackedCoroutines();
             // Teardown can bypass CloseVRPanel() (watcher OnDisable/OnDestroy,
             // manager OnDestroy); persist any unsaved VR setting changes so
@@ -530,6 +612,7 @@ namespace NSLTVR
             // _panelOpen from blocking VR Options on re-entry after direct unpause (R3 / menu destroy)
             _isTearingDown = false;
             _panelOpen = false;
+            _suppressBackFrames = 0;
             _vrSubmenuButtons.Clear();
             _originalPauseMenuButtons.Clear();
 
@@ -908,32 +991,46 @@ namespace NSLTVR
                     
                     // Search for ALL TMP_Text components in the entire hierarchy under root
                     var allTMP = root.GetComponentsInChildren<TMPro.TMP_Text>(true);
-                    
+
                     // Collect ALL headers matching "main menu" or "pause menu" (trimmed, case-insensitive)
                     foreach (var tmp in allTMP)
                     {
-                        if (tmp != null && tmp.text != null && tmp.text.Length > 0)
+                        if (tmp != null && tmp.text != null && tmp.text.Length > 0
+                            && IsComponentInPauseMenuHierarchy(tmp, pauseMenuController))
                         {
                             string trimmedText = tmp.text.Trim();
                             string lowerText = trimmedText.ToLowerInvariant();
-                            
+
                             // Match "main menu" or "pause menu" exactly (case-insensitive, trimmed)
                             if (lowerText == "main menu" || lowerText == "pause menu")
                             {
                                 HeaderInfo header = new HeaderInfo();
                                 header.tmpText = tmp;
                                 header.originalText = tmp.text;
-                                
-                                // Cache ALL I2.Loc components on this header's GameObject
-                                var components = tmp.gameObject.GetComponentsInChildren<Component>(true);
-                                foreach (var comp in components)
-                                {
-                                    if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                                    {
-                                        header.iLocComponents.Add(comp);
-                                    }
-                                }
-                                
+
+                                // Cache I2.Loc components on this header's own GameObject only.
+                                CollectHeaderILocComponents(header, tmp);
+
+                                _collectedHeaders.Add(header);
+                            }
+                        }
+                    }
+
+                    // Legacy UnityEngine.UI.Text headers: tracked so RestorePauseMenuTitle()
+                    // can restore them (previously only mutated by RescanHeadersAfterFlip).
+                    var allLegacyText = root.GetComponentsInChildren<Text>(true);
+                    foreach (var txt in allLegacyText)
+                    {
+                        if (txt != null && txt.text != null && txt.text.Length > 0
+                            && IsComponentInPauseMenuHierarchy(txt, pauseMenuController))
+                        {
+                            string lowerText = txt.text.Trim().ToLowerInvariant();
+                            if (lowerText == "main menu" || lowerText == "pause menu")
+                            {
+                                HeaderInfo header = new HeaderInfo();
+                                header.uiText = txt;
+                                header.originalText = txt.text;
+                                CollectHeaderILocComponents(header, txt);
                                 _collectedHeaders.Add(header);
                             }
                         }
@@ -965,34 +1062,42 @@ namespace NSLTVR
             }
 
             // Save original title text and override ALL collected headers with "VR Options"
-            try
+            // Guarded: never mutate headers while tearing down, and only touch
+            // headers still inside the active pause menu hierarchy.
+            if (!_isTearingDown)
             {
-                // Override all collected headers
-                foreach (var header in _collectedHeaders)
+                try
                 {
-                    if (header.tmpText != null && header.tmpText.text != "VR Options")
+                    // Override all collected headers
+                    foreach (var header in _collectedHeaders)
                     {
-                        header.tmpText.text = "VR Options";
-                        header.tmpText.ForceMeshUpdate();
-                    }
-                }
-                
-                // Disable ALL I2.Loc components on all collected headers to prevent localization overrides
-                foreach (var header in _collectedHeaders)
-                {
-                    foreach (var comp in header.iLocComponents)
-                    {
-                        var behaviour = comp as Behaviour;
-                        if (behaviour != null)
+                        if (header.tmpText != null && header.tmpText.text != "VR Options"
+                            && IsComponentInPauseMenuHierarchy(header.tmpText, pauseMenuController))
                         {
-                            behaviour.enabled = false;
+                            header.tmpText.text = "VR Options";
+                            header.tmpText.ForceMeshUpdate();
+                        }
+                        if (header.uiText != null && header.uiText.text != "VR Options"
+                            && IsComponentInPauseMenuHierarchy(header.uiText, pauseMenuController))
+                        {
+                            header.uiText.text = "VR Options";
+                        }
+                    }
+
+                    // Disable ALL I2.Loc components on all collected headers to prevent localization overrides
+                    foreach (var header in _collectedHeaders)
+                    {
+                        Component anchor = header.tmpText != null ? (Component)header.tmpText : (Component)header.uiText;
+                        if (anchor != null && IsComponentInPauseMenuHierarchy(anchor, pauseMenuController))
+                        {
+                            DisableHeaderILocComponents(header);
                         }
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error setting title: " + ex.Message);
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error setting title: " + ex.Message);
+                }
             }
 
             // Play the forward page flip animation when opening VR Options
@@ -1331,9 +1436,11 @@ namespace NSLTVR
         /// Shared helper to check if a text component matches header patterns and disable I2.Loc components.
         /// Returns true if the component was processed as a header.
         /// </summary>
-        private bool ProcessHeaderComponent(Component textComponent, string text, string parentPath, HashSet<GameObject> seenHeaders)
+        private bool ProcessHeaderComponent(Component textComponent, string text, string parentPath, HashSet<GameObject> seenHeaders, Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
         {
             if (textComponent == null || seenHeaders.Contains(textComponent.gameObject)) return false;
+            if (!_panelOpen || _isTearingDown) return false;
+            if (!IsComponentInPauseMenuHierarchy(textComponent, pauseMenuController)) return false;
 
             string lowerText = text != null ? text.Trim().ToLowerInvariant() : "";
 
@@ -1376,44 +1483,25 @@ namespace NSLTVR
         {
             // Wait 2 frames for the page flip animation to complete
             yield return null;
-            if (_isTearingDown) yield break;
+            if (_isTearingDown || !_panelOpen) yield break;
             yield return null;
-            if (_isTearingDown) yield break;
+            if (_isTearingDown || !_panelOpen) yield break;
 
-            // Build list of search roots: controllerTransform.root AND UI/UIPawsMenu/Visual/Book
+            // Only ever search inside the active pause menu hierarchy:
+            // pauseMenuController.transform.root and the
+            // UI/UIPawsMenu/Visual/Book subtree resolved from that root.
+            // No GameObject.Find fallback: a scene-wide lookup could return
+            // a Book belonging to a different (stale) pause menu instance.
+            if (pauseMenuController == null || pauseMenuController.transform == null
+                || pauseMenuController.transform.root == null) yield break;
+
             List<Transform> searchRoots = new List<Transform>();
-            
-            // Add controllerTransform.root
-            if (_vrOptionsButton != null && _vrOptionsButton.transform.root != null)
-            {
-                searchRoots.Add(_vrOptionsButton.transform.root);
-            }
+            searchRoots.Add(pauseMenuController.transform.root);
 
-            // Add UI/UIPawsMenu/Visual/Book (resolved from pauseMenuController.transform.root)
-            Transform bookTransform = null;
-            if (pauseMenuController != null && pauseMenuController.transform != null && pauseMenuController.transform.root != null)
-            {
-                bookTransform = pauseMenuController.transform.root.Find("UI/UIPawsMenu/Visual/Book");
-            }
-            
-            // Fallback to GameObject.Find if root search fails
-            if (bookTransform == null)
-            {
-                GameObject bookGO = GameObject.Find("UI/UIPawsMenu/Visual/Book");
-                if (bookGO != null)
-                {
-                    bookTransform = bookGO.transform;
-                }
-            }
-            
+            Transform bookTransform = pauseMenuController.transform.root.Find("UI/UIPawsMenu/Visual/Book");
             if (bookTransform != null)
             {
                 searchRoots.Add(bookTransform);
-            }
-
-            if (searchRoots.Count == 0)
-            {
-                yield break;
             }
 
             // Deduplicate headers by GameObject reference
@@ -1431,7 +1519,7 @@ namespace NSLTVR
                     string text = tmp.text != null ? tmp.text.Trim() : "";
                     string parentPath = GetParentPath(tmp.transform);
 
-                    if (ProcessHeaderComponent(tmp, text, parentPath, seenHeaders))
+                    if (ProcessHeaderComponent(tmp, text, parentPath, seenHeaders, pauseMenuController))
                     {
                         // Check if already in _collectedHeaders
                         bool alreadyCollected = false;
@@ -1449,24 +1537,10 @@ namespace NSLTVR
                             HeaderInfo newHeader = new HeaderInfo();
                             newHeader.tmpText = tmp;
                             newHeader.originalText = text;
-                            newHeader.iLocComponents = new List<Component>();
-                            
-                            // Disable I2.Loc components and collect them
-                            Component[] allComps = tmp.GetComponents<Component>();
-                            foreach (Component comp in allComps)
-                            {
-                                if (comp == null) continue;
-                                string compName = comp.GetType().FullName;
-                                if (compName != null && (compName.Contains("I2.Loc") || compName.Contains("Localization")))
-                                {
-                                    Behaviour behaviour = comp as Behaviour;
-                                    if (behaviour != null)
-                                    {
-                                        newHeader.iLocComponents.Add(comp);
-                                    }
-                                }
-                            }
-                            
+                            // ProcessHeaderComponent already disabled I2.Loc on this
+                            // GameObject; collect the same set for restore.
+                            CollectHeaderILocComponents(newHeader, tmp);
+
                             _collectedHeaders.Add(newHeader);
                             newHeadersFound++;
                         }
@@ -1489,8 +1563,29 @@ namespace NSLTVR
                     string text = txt.text != null ? txt.text.Trim() : "";
                     string parentPath = GetParentPath(txt.transform);
 
-                    if (ProcessHeaderComponent(txt, text, parentPath, seenHeaders))
+                    if (ProcessHeaderComponent(txt, text, parentPath, seenHeaders, pauseMenuController))
                     {
+                        // Track legacy Text headers so RestorePauseMenuTitle()
+                        // restores their original text and re-enables I2.Loc.
+                        bool alreadyCollected = false;
+                        foreach (var header in _collectedHeaders)
+                        {
+                            if (header.uiText == txt)
+                            {
+                                alreadyCollected = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyCollected)
+                        {
+                            HeaderInfo newHeader = new HeaderInfo();
+                            newHeader.uiText = txt;
+                            newHeader.originalText = text;
+                            CollectHeaderILocComponents(newHeader, txt);
+                            _collectedHeaders.Add(newHeader);
+                            newHeadersFound++;
+                        }
+
                         // Re-assert "VR Options"
                         if (txt.text != "VR Options")
                         {
@@ -1923,31 +2018,31 @@ namespace NSLTVR
         {
             try
             {
-                // Restore ALL collected headers (skip null tmpText entries)
+                // Restore ALL collected headers (skip entries whose text components are both null).
+                // Deliberately not guarded on !_panelOpen: the lifecycle watcher sets
+                // _panelOpen = false before calling this, and restore is teardown-safe cleanup.
                 for (int i = _collectedHeaders.Count - 1; i >= 0; i--)
                 {
                     var header = _collectedHeaders[i];
-                    if (header.tmpText == null)
+                    if (header.tmpText == null && header.uiText == null)
                     {
                         _collectedHeaders.RemoveAt(i);
                         continue;
                     }
-                    
-                    if (header.originalText != null && header.tmpText.text != header.originalText)
+
+                    if (header.tmpText != null && header.originalText != null && header.tmpText.text != header.originalText)
                     {
                         header.tmpText.text = header.originalText;
                         header.tmpText.ForceMeshUpdate();
                     }
-                    
-                    // Re-enable ALL I2.Loc components on this header
-                    foreach (var comp in header.iLocComponents)
+
+                    if (header.uiText != null && header.originalText != null && header.uiText.text != header.originalText)
                     {
-                        var behaviour = comp as Behaviour;
-                        if (behaviour != null)
-                        {
-                            behaviour.enabled = true;
-                        }
+                        header.uiText.text = header.originalText;
                     }
+
+                    // Re-enable ALL I2.Loc components on this header
+                    ReEnableHeaderILocComponents(header);
                 }
                 
                 // Clear cached references
@@ -2564,24 +2659,41 @@ namespace NSLTVR
         /// </summary>
         private void LateUpdate()
         {
-            if (!_panelOpen || _isClosingPanel || _collectedHeaders.Count == 0) return;
+            if (!_panelOpen || _isClosingPanel || _isTearingDown || _collectedHeaders.Count == 0) return;
 
-            // Guard ALL collected headers (skip and remove null tmpText entries)
+            // Resolve the active pause menu controller once; only touch headers inside its hierarchy.
+            var pauseMenuController = GetCachedPauseMenuController();
+            if (pauseMenuController == null) return;
+
+            // Guard ALL collected headers (skip and remove entries whose text components are both null)
             for (int i = _collectedHeaders.Count - 1; i >= 0; i--)
             {
                 var header = _collectedHeaders[i];
-                if (header.tmpText == null)
+                if (header.tmpText == null && header.uiText == null)
                 {
                     _collectedHeaders.RemoveAt(i);
                     continue;
                 }
-                
+
+                // Never touch headers outside the active pause menu hierarchy.
+                bool inHierarchy = false;
+                if (header.tmpText != null && IsComponentInPauseMenuHierarchy(header.tmpText, pauseMenuController)) inHierarchy = true;
+                if (header.uiText != null && IsComponentInPauseMenuHierarchy(header.uiText, pauseMenuController)) inHierarchy = true;
+                if (!inHierarchy) continue;
+
                 // Re-assert "VR Options" if overwritten
-                if (header.tmpText.text != "VR Options")
+                if (header.tmpText != null && header.tmpText.text != "VR Options")
                 {
                     string oldText = header.tmpText.text;
                     header.tmpText.text = "VR Options";
                     header.tmpText.ForceMeshUpdate();
+                    Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
+                }
+
+                if (header.uiText != null && header.uiText.text != "VR Options")
+                {
+                    string oldText = header.uiText.text;
+                    header.uiText.text = "VR Options";
                     Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
                 }
 
@@ -2810,14 +2922,29 @@ for (int i = 0; i < _entries.Count; i++)
                 }
 
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
-                if (manager != null && manager._panelOpen)
+                if (manager != null)
                 {
-                    manager._panelOpen = false;
-                    manager._vrSubmenuButtons.Clear();
-                    // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
-                    
-                    // Restore pause menu title to original text
-                    manager.RestorePauseMenuTitle();
+                    // Reached only when !_isClosingPanel && !_isTimelineFlipping
+                    // (both early-return above). Never leave _suppressBackFrames
+                    // stranded > 0 when the pause controller stops updating, and
+                    // do not leave NavBackAction disabled if the menu closes
+                    // during suppress frames.
+                    manager._suppressBackFrames = 0;
+                    if (manager._savedNavBackActionGO != null)
+                    {
+                        manager._savedNavBackActionGO.SetActive(true);
+                        manager._savedNavBackActionGO = null;
+                    }
+
+                    if (manager._panelOpen)
+                    {
+                        manager._panelOpen = false;
+                        manager._vrSubmenuButtons.Clear();
+                        // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
+
+                        // Restore pause menu title to original text
+                        manager.RestorePauseMenuTitle();
+                    }
                 }
             }
 
@@ -2864,15 +2991,21 @@ for (int i = 0; i < _entries.Count; i++)
         /// </summary>
         private System.Collections.IEnumerator ClearTimelineFlipFlagAfterDelay(UnityEngine.Playables.PlayableDirector director)
         {
-            // Wait for a reasonable duration for the page-flip animation to complete
-            // Typical Timeline animations are 0.5-1.5 seconds, so wait 2 seconds as a safety margin
-            yield return new WaitForSeconds(2.0f);
+            // Wait until the page-flip Timeline actually stops playing instead of a blind
+            // fixed delay. Use Time.unscaledTime for the safety timeout so the wait still
+            // progresses while paused (Time.timeScale == 0).
+            float deadline = Time.unscaledTime + 2.0f;
+            while (director != null && director.state == UnityEngine.Playables.PlayState.Playing && Time.unscaledTime < deadline)
+            {
+                if (_isTearingDown) yield break;
+                yield return null;
+            }
 
             // If teardown stopped tracking us, do not clear the flag on a stale
             // session; ClearSceneReferences() already reset the scene state.
             if (_isTearingDown) yield break;
 
-            // Clear the guard flag now that the Timeline should have completed
+            // Clear the guard flag now that the Timeline has completed (or timed out)
             _isTimelineFlipping = false;
         }
 
@@ -3516,8 +3649,12 @@ for (int i = 0; i < _entries.Count; i++)
         {
             VRPauseMenuManager manager = VRPauseMenuManager.Instance;
 
-            // Block PlayableDirector.Play when panel is open, during suppress frames, and B button is not held
-            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
+            // Block PlayableDirector.Play only while the VR panel is open (and
+            // the R3 StickClick bypass is not held). Do NOT block during
+            // _suppressBackFrames after the panel is already closed: those
+            // frames exist only to swallow the closing B press, and blocking
+            // here stranded the level-completion book animation.
+            if (manager != null && manager._panelOpen && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
             {
                 // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive).
                 // Zero-allocation: IndexOf(OrdinalIgnoreCase) on the original name instead of
@@ -3531,6 +3668,20 @@ for (int i = 0; i < _entries.Count; i++)
 
                 if (!isAllowed)
                 {
+                    // Instrument the block so a still-stuck animation can be
+                    // identified by exact GameObject name/path in the log.
+                    string goPath = "<null>";
+                    if (__instance != null && __instance.gameObject != null)
+                    {
+                        goPath = __instance.gameObject.name;
+                        Transform parent = __instance.gameObject.transform.parent;
+                        while (parent != null)
+                        {
+                            goPath = parent.name + "/" + goPath;
+                            parent = parent.parent;
+                        }
+                    }
+                    // Plugin.Log.LogWarning("[VRPauseMenu] Blocking PlayableDirector.Play while VR panel open: '" + goName + "' path='" + goPath + "'");
                     return false; // Prevent original method from running
                 }
             }
