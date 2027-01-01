@@ -273,10 +273,38 @@ namespace NSLTVR
             }
         }
 
+        // Destroy every intermediate part Mesh tracked in h.Parts (created by ToMesh
+        // during Load) and clear the list. CombineMeshes copies vertex/index data
+        // synchronously, so source meshes are safe to destroy immediately after a
+        // successful combine. Idempotent: safe when Parts is null/empty or a mesh
+        // was already destroyed (Unity's overloaded == treats a destroyed Object
+        // as null). C# 5 / Unity 2017.4 compatible.
+        private static void DestroyTrackedPartMeshes(HandVis h)
+        {
+            if (h == null || h.Parts == null) return;
+            for (int i = 0; i < h.Parts.Count; i++)
+            {
+                Mesh partMesh = h.Parts[i].mesh;
+                if (partMesh != null) UnityEngine.Object.Destroy(partMesh);
+            }
+            h.Parts.Clear();
+        }
+
         public void Dispose()
         {
             foreach (var h in _hands)
             {
+                DestroyTrackedPartMeshes(h);
+                if (h.PartNames != null) h.PartNames.Clear();
+                if (h.PartCenters != null) h.PartCenters.Clear();
+                h.Pending = null;
+                h.Parts = null;
+                h.ModelName = null;
+                if (h.Guide != null)
+                {
+                    UnityEngine.Object.Destroy(h.Guide);
+                    h.Guide = null;
+                }
                 if (h.Go != null)
                 {
                     MeshFilter mf = h.Go.GetComponent<MeshFilter>();
@@ -290,17 +318,46 @@ namespace NSLTVR
                     h.Go = null;
                 }
                 h.CachedRenderer = null;
-                h.Guide = null;
                 h.GuideLabels = null;
+                h.Index = OpenVR.k_unTrackedDeviceIndexInvalid;
+                h.Failed = false;
             }
             if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
             if (_textMat != null) { UnityEngine.Object.Destroy(_textMat); _textMat = null; }
             if (_shadowMat != null) { UnityEngine.Object.Destroy(_shadowMat); _shadowMat = null; }
             if (_lineMat != null) { UnityEngine.Object.Destroy(_lineMat); _lineMat = null; }
+            // _font is a builtin Resources font (shared, not owned): drop the
+            // reference only, never Destroy it.
+            _font = null;
+            // _parent is readonly (set once in the constructor); it is a
+            // Transform owned by OwnVR's rig, not by this instance, so it
+            // must not be destroyed here -- only the reference is dropped
+            // implicitly when this instance is discarded.
+            _appliedVis = -1f;
+            _lastGuide = false;
+            _nextRoleCheck = -1f;
+            // Static caches outlive this instance: clear them so a disposed
+            // OwnHands does not retain a destroyed pause controller or a
+            // stale title-screen result across scene transitions / re-init.
+            // Scene-change invalidation in PauseMenuOpen() remains the
+            // normal path; this only runs on teardown.
+            s_pauseController = null;
+            s_pauseSceneBuildIndex = -1;
+            s_nextPauseCheck = -1f;
+            s_isTitleScreen = false;
+            s_nextTitleCheck = -1f;
         }
 
         private void Reset(HandVis h, uint idx)
         {
+            DestroyTrackedPartMeshes(h);
+            if (h.PartNames != null) h.PartNames.Clear();
+            if (h.PartCenters != null) h.PartCenters.Clear();
+            if (h.Guide != null)
+            {
+                UnityEngine.Object.Destroy(h.Guide);
+                h.Guide = null;
+            }
             if (h.Go != null)
             {
                 MeshFilter mf = h.Go.GetComponent<MeshFilter>();
@@ -314,7 +371,6 @@ namespace NSLTVR
             }
             h.Go = null;
             h.CachedRenderer = null;
-            h.Guide = null;
             h.GuideLabels = null;
             h.Index = idx;
             h.ModelName = null;
@@ -377,8 +433,21 @@ namespace NSLTVR
             if (h.Parts.Count == 0) { h.Failed = true; Plugin.Log.LogWarning("OWNVR: no controller model for " + h.Role); return; }
 
             var combined = new Mesh();
+            // Unity 2017.4: Mesh.indexFormat / Rendering.IndexFormat.UInt32 is available in
+            // UnityEngine.CoreModule (referenced by build.ps1). Keep UInt32 so combined
+            // controller models with >65k vertices do not overflow UInt16 indices.
+            // Fallback if targeting an older assembly without indexFormat: omit this line
+            // and rely on the default UInt16 format (safe only below 65,536 vertices).
             combined.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
             combined.CombineMeshes(h.Parts.ToArray(), true, true);
+            // CombineMeshes copied all part data synchronously into `combined`;
+            // destroy every intermediate part Mesh so they do not leak on
+            // controller connect or role changes. PartCenters is kept for
+            // BuildGuide; PartNames is no longer needed after the combine.
+            DestroyTrackedPartMeshes(h);
+            h.Parts = null;
+            h.Pending = null;
+            if (h.PartNames != null) h.PartNames.Clear();
             h.Go = new GameObject("NSLTVR_Hand" + h.Role);
             h.Go.layer = OwnVR.OverlayLayer;   // VR only, not the desktop window
             h.Go.transform.SetParent(_parent, false);
@@ -415,6 +484,8 @@ namespace NSLTVR
                 tris[i + 2] = (ushort)raw[i + 1];
             }
             var mesh = new Mesh();
+            // See combined-mesh note above: UInt32 indexFormat is present in Unity 2017.4's
+            // CoreModule; omit this line only if retargeting to a pre-indexFormat assembly.
             mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
             mesh.vertices = verts;
             mesh.normals = norms;

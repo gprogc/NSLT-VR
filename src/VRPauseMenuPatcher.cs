@@ -124,6 +124,13 @@ namespace NSLTVR
         // Set to true during Timeline page-flip animations to ignore lifecycle callbacks.
         private static bool _isTimelineFlipping;
 
+        // Active RescanHeadersAfterFlip / ClearTimelineFlipFlagAfterDelay coroutines, so
+        // ClearSceneReferences()/OnDestroy() can stop them instead of letting them touch
+        // cleared scene references after teardown. _isTearingDown is a second guard for
+        // coroutines that resume after a yield during teardown.
+        private readonly List<Coroutine> _trackedCoroutines = new List<Coroutine>();
+        private bool _isTearingDown;
+
         // Multi-header tracking: collect ALL TMP_Text headers matching "main menu" or "pause menu"
         private class HeaderInfo
         {
@@ -142,6 +149,8 @@ namespace NSLTVR
         // Cached reflection handles (resolved once, lazily; null means "not found" after first resolution).
         private static bool _reflectionCacheReady;
         private static FieldInfo _cachedButtonLabelField;
+        private static FieldInfo[] _cachedUIButtonDelegateFields;
+        private static FieldInfo[] _cachedUIButtonUnityEventFields;
         private static FieldInfo _cachedSfxOnClickField;
         private static PropertyInfo _cachedUIButtonSelectedProp;
         private static MethodInfo _cachedUIButtonOnDeselectMethod;
@@ -203,6 +212,22 @@ namespace NSLTVR
             _cachedUIListSelectedIndexField = typeof(UIList).GetField("SelectedIndex", inst);
             _cachedUIListCurrentIndexField = typeof(UIList).GetField("CurrentIndex", inst);
             _cachedUIListSelectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", inst);
+            // UIButton click-delegate / UnityEvent fields, resolved once so
+            // InjectVRButton() does not re-scan the type on every injection.
+            string[] delegateFieldNames = new string[] { "onClick", "OnClick", "clickAction", "ClickAction", "_onClick", "_clickAction" };
+            var delegateFields = new System.Collections.Generic.List<FieldInfo>();
+            foreach (string fieldName in delegateFieldNames)
+            {
+                FieldInfo f = FindInstanceField(typeof(UIButton), fieldName);
+                if (f != null) delegateFields.Add(f);
+            }
+            _cachedUIButtonDelegateFields = delegateFields.ToArray();
+            var unityEventFields = new System.Collections.Generic.List<FieldInfo>();
+            foreach (FieldInfo f in typeof(UIButton).GetFields(inst))
+            {
+                if (typeof(UnityEngine.Events.UnityEvent).IsAssignableFrom(f.FieldType)) unityEventFields.Add(f);
+            }
+            _cachedUIButtonUnityEventFields = unityEventFields.ToArray();
         }
 
         private Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController GetCachedPauseMenuController()
@@ -255,6 +280,13 @@ namespace NSLTVR
         private static void InvokeUIButtonMethod(UIButton btn, MethodInfo method, object[] args)
         {
             if (method != null && btn != null) method.Invoke(btn, args);
+        }
+
+        internal static void PlayCachedClickSound(UIButton button)
+        {
+            if (button == null) return;
+            EnsureReflectionCache();
+            InvokeUIButtonMethod(button, _cachedUIButtonPlayClickSoundMethod, null);
         }
         
         // Cached PlayableDirector components for page flip animations
@@ -420,12 +452,55 @@ namespace NSLTVR
             _instance = this;
         }
 
+        // Starts a coroutine and tracks its handle so teardown can stop it.
+        // The wrapper removes its own handle on completion: this manager is a
+        // DontDestroyOnLoad singleton and OnDisable does not clear the list,
+        // so without self-removal completed handles accumulated unboundedly
+        // across repeated pause/unpause cycles.
+        private Coroutine StartTrackedCoroutine(System.Collections.IEnumerator routine)
+        {
+            Coroutine[] holder = new Coroutine[1];
+            Coroutine handle = StartCoroutine(TrackedWrapper(routine, holder));
+            holder[0] = handle;
+            if (handle != null) _trackedCoroutines.Add(handle);
+            return handle;
+        }
+
+        private System.Collections.IEnumerator TrackedWrapper(System.Collections.IEnumerator routine, Coroutine[] holder)
+        {
+            yield return routine;
+            if (holder[0] != null) _trackedCoroutines.Remove(holder[0]);
+        }
+
+        // Stops every tracked coroutine and clears the handle list. Safe to call
+        // repeatedly and when no coroutines are active.
+        private void StopTrackedCoroutines()
+        {
+            for (int i = 0; i < _trackedCoroutines.Count; i++)
+            {
+                Coroutine handle = _trackedCoroutines[i];
+                if (handle != null) StopCoroutine(handle);
+            }
+            _trackedCoroutines.Clear();
+        }
+
         /// <summary>
         /// Clears all scene references to prevent stale state when the pause menu is destroyed.
         /// Called from OnDestroy() to ensure clean state for future pause menu sessions.
         /// </summary>
         internal void ClearSceneReferences()
         {
+            _isTearingDown = true;
+            StopTrackedCoroutines();
+            // Teardown can bypass CloseVRPanel() (watcher OnDisable/OnDestroy,
+            // manager OnDestroy); persist any unsaved VR setting changes so
+            // they are not silently lost. Null-safe: Plugin.Instance and
+            // Plugin.Config may both be gone during shutdown.
+            if (_vrSettingsDirty)
+            {
+                _vrSettingsDirty = false;
+                Plugin.SaveConfig();
+            }
             _pauseMenuController = null;
             _vrOptionsButton = null;
             _savedNavBackActionGO = null;
@@ -453,6 +528,7 @@ namespace NSLTVR
 
             // CRITICAL FIX: Reset stale state from previous pause sessions to prevent
             // _panelOpen from blocking VR Options on re-entry after direct unpause (R3 / menu destroy)
+            _isTearingDown = false;
             _panelOpen = false;
             _vrSubmenuButtons.Clear();
             _originalPauseMenuButtons.Clear();
@@ -627,10 +703,10 @@ namespace NSLTVR
             // Cache the SFXOnClick field from the template button for Wwise click sound
             try
             {
-                FieldInfo sfxField = typeof(UIButton).GetField("SFXOnClick", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (sfxField != null)
+                EnsureReflectionCache();
+                if (_cachedSfxOnClickField != null)
                 {
-                    _clickSfxEvent = sfxField.GetValue(_vrOptionsButton) as string;
+                    _clickSfxEvent = _cachedSfxOnClickField.GetValue(_vrOptionsButton) as string;
                 }
                 else
                 {
@@ -664,23 +740,22 @@ namespace NSLTVR
             }
 
             // CRITICAL FIX: Clear any UIButton-specific click delegates/callbacks that might trigger pause menu actions
-            // Check for common delegate fields on UIButton (Action, UnityEvent, OnClick delegates)
-            var buttonType = typeof(UIButton);
-            string[] potentialDelegateFields = new string[] { "onClick", "OnClick", "clickAction", "ClickAction", "_onClick", "_clickAction" };
-            foreach (var fieldName in potentialDelegateFields)
+            // (Action, UnityEvent, OnClick delegates). Field handles are resolved
+            // once in EnsureReflectionCache() instead of re-scanning UIButton
+            // on every injection.
+            EnsureReflectionCache();
+            if (_cachedUIButtonDelegateFields != null)
             {
-                FieldInfo field = buttonType.GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (field != null)
+                foreach (FieldInfo field in _cachedUIButtonDelegateFields)
                 {
                     field.SetValue(_vrOptionsButton, null);
                 }
             }
 
-            // Also check for any UnityEvent fields that might be wired to pause menu actions
-            FieldInfo[] allFields = buttonType.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            foreach (var field in allFields)
+            // Also clear any UnityEvent fields that might be wired to pause menu actions.
+            if (_cachedUIButtonUnityEventFields != null)
             {
-                if (typeof(UnityEngine.Events.UnityEvent).IsAssignableFrom(field.FieldType))
+                foreach (FieldInfo field in _cachedUIButtonUnityEventFields)
                 {
                     var unityEvent = field.GetValue(_vrOptionsButton) as UnityEngine.Events.UnityEvent;
                     if (unityEvent != null)
@@ -931,7 +1006,7 @@ namespace NSLTVR
                     _flutterPagesForward.Play();
                     // CRITICAL FIX: Keep _isTimelineFlipping active for the duration of the Timeline animation
                     // by starting a coroutine that clears the flag after the Timeline completes.
-                    StartCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesForward));
+                    StartTrackedCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesForward));
                 }
                 else
                 {
@@ -946,7 +1021,7 @@ namespace NSLTVR
 
             // CRITICAL FIX: Schedule post-flip re-scan to collect headers that become visible after page flip animation
             // Search under controllerTransform.root AND UI/UIPawsMenu/Visual/Book (deduplicated)
-            StartCoroutine(RescanHeadersAfterFlip(pauseMenuController));
+            StartTrackedCoroutine(RescanHeadersAfterFlip(pauseMenuController));
 
             EnsureReflectionCache();
             if (_cachedControllerMyUIListField == null)
@@ -1301,7 +1376,9 @@ namespace NSLTVR
         {
             // Wait 2 frames for the page flip animation to complete
             yield return null;
+            if (_isTearingDown) yield break;
             yield return null;
+            if (_isTearingDown) yield break;
 
             // Build list of search roots: controllerTransform.root AND UI/UIPawsMenu/Visual/Book
             List<Transform> searchRoots = new List<Transform>();
@@ -1499,7 +1576,7 @@ namespace NSLTVR
 
         /// <summary>
         /// Helper method to create a VR sub-menu button by cloning the VR Options button template.
-        /// This deduplicates the common button creation pattern used for all 7 VR settings buttons.
+        /// This deduplicates the common button creation pattern used for all 9 VR settings buttons.
         /// </summary>
         /// <param name="buttonName">The name to assign to the cloned button GameObject</param>
         /// <param name="onClickAction">The action to invoke when the button is clicked</param>
@@ -1649,7 +1726,7 @@ namespace NSLTVR
                     _flutterPagesBackward.Play();
                     // CRITICAL FIX: Keep _isTimelineFlipping active for the duration of the Timeline animation
                     // by starting a coroutine that clears the flag after the Timeline completes.
-                    StartCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesBackward));
+                    StartTrackedCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesBackward));
                 }
                 else
                 {
@@ -1701,7 +1778,7 @@ namespace NSLTVR
                 if (_vrSettingsDirty)
                 {
                     _vrSettingsDirty = false;
-                    Plugin.Instance.Config.Save();
+                    Plugin.SaveConfig();
                 }
 
                 var pauseMenuController = GetCachedPauseMenuController();
@@ -1896,7 +1973,7 @@ namespace NSLTVR
             // This prevents the pause book from closing immediately after pressing B in VR Options.
             if (!_panelOpen && _suppressBackFrames <= 0)
             {
-                bool bButtonHeld = VRControllers.Right.B;
+                bool bButtonHeld = VRControllers.Right.Connected && VRControllers.Right.B;
                 if (!bButtonHeld && _savedNavBackActionGO != null)
                 {
                     _savedNavBackActionGO.SetActive(true);
@@ -1942,11 +2019,23 @@ namespace NSLTVR
             return (closestIndex + 1) % presets.Length;
         }
 
+        // Single keeper-retrieval path for all label updates: retarget EVERY
+        // keeper in the button subtree (root or nested child), so a keeper
+        // attached to a child object is never missed. CreateVRSubmenuButton
+        // is the only attach path and already collapses clones to one keeper;
+        // this helper is the only update path.
+        private static void SetAllLabelKeepers(UIButton button, string newLabel)
+        {
+            if (button == null) return;
+            var keepers = button.GetComponentsInChildren<VRButtonLabelKeeper>(true);
+            for (int i = 0; i < keepers.Length; i++)
+                if (keepers[i] != null) keepers[i].TargetLabel = newLabel;
+        }
+
         private void UpdateCycleLabel(UIButton button, string newLabel, ref TMP_Text labelFieldRef)
         {
             if (button == null) return;
-            var keeper = button.GetComponentInChildren<VRButtonLabelKeeper>(true);
-            if (keeper != null) keeper.TargetLabel = newLabel;
+            SetAllLabelKeepers(button, newLabel);
             SetAllLabelTexts(button, newLabel, ref labelFieldRef);
         }
 
@@ -2207,17 +2296,10 @@ namespace NSLTVR
                     _worldScaleLabel.text = newText;
                     _worldScaleLabel.ForceMeshUpdate();
                 }
-                
-                // Also update the VRButtonLabelKeeper's target label
-                if (_worldScaleButton != null)
-                {
-                    var keeper = _worldScaleButton.GetComponent<VRButtonLabelKeeper>();
-                    if (keeper != null)
-                    {
-                        keeper.TargetLabel = FormatWorldScaleLabel(Plugin.WorldScale.Value);
-                    }
-                }
             }
+            // Delegate keeper retargeting to the shared helper so a keeper on
+            // a nested child is updated too (root-only GetComponent missed it).
+            SetAllLabelKeepers(_worldScaleButton, FormatWorldScaleLabel(Plugin.WorldScale.Value));
         }
 
         /// <summary>
@@ -2228,8 +2310,12 @@ namespace NSLTVR
         {
             if (!_panelOpen) return;
 
+            // Guard against uninitialized/unconnected controller state: the
+            // static Hand structs are zero-initialized, so reads are safe but
+            // must not be treated as presses before Poll() has run.
+            bool rightConnected = VRControllers.Right.Connected;
             // Check for B button press (right controller) - close sub-menu
-            bool bPressed = VRControllers.Right.B;
+            bool bPressed = rightConnected && VRControllers.Right.B;
             
             if (bPressed && !_lastBPressed)
             {
@@ -2240,7 +2326,7 @@ namespace NSLTVR
             _lastBPressed = bPressed;
 
             // Check for A button press - cycle the selected VR sub-menu button
-            bool aPressed = VRControllers.Right.A;
+            bool aPressed = rightConnected && VRControllers.Right.A;
             if (aPressed && !_lastAPressed)
             {
                 // Determine which button is currently selected in UIList
@@ -2409,13 +2495,7 @@ namespace NSLTVR
         /// </summary>
         private void PlayButtonClickSound(UIButton button)
         {
-            if (button == null) return;
-
-            EnsureReflectionCache();
-            if (_cachedUIButtonPlayClickSoundMethod != null)
-            {
-                InvokeUIButtonMethod(button, _cachedUIButtonPlayClickSoundMethod, null);
-            }
+            PlayCachedClickSound(button);
         }
 
         /// <summary>
@@ -2787,7 +2867,11 @@ for (int i = 0; i < _entries.Count; i++)
             // Wait for a reasonable duration for the page-flip animation to complete
             // Typical Timeline animations are 0.5-1.5 seconds, so wait 2 seconds as a safety margin
             yield return new WaitForSeconds(2.0f);
-            
+
+            // If teardown stopped tracking us, do not clear the flag on a stale
+            // session; ClearSceneReferences() already reset the scene state.
+            if (_isTearingDown) yield break;
+
             // Clear the guard flag now that the Timeline should have completed
             _isTimelineFlipping = false;
         }
@@ -2810,6 +2894,7 @@ for (int i = 0; i < _entries.Count; i++)
 
         private void OnDestroy()
         {
+            if (_instance == this) _instance = null;
             ClearSceneReferences();
         }
     }
@@ -2851,7 +2936,7 @@ for (int i = 0; i < _entries.Count; i++)
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
                 
                 // Block OnRootMenuButtonSelected during VR sub-menu / suppress frames (but allow R3 to exit)
-                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
                 {
                     return false;
                 }
@@ -2869,7 +2954,7 @@ for (int i = 0; i < _entries.Count; i++)
                 bool isVRButton = (targetGO == manager._vrOptionsButton.gameObject);
                 if (!isVRButton && manager._panelOpen)
                 {
-                    // Check if this button is one of our VR sub-menu buttons (World Scale or Back)
+                    // Check if this button is one of our 9 VR sub-menu buttons
                     foreach (UIButton subBtn in manager._vrSubmenuButtons)
                     {
                         if (subBtn != null && targetGO == subBtn.gameObject)
@@ -2882,15 +2967,8 @@ for (int i = 0; i < _entries.Count; i++)
 
                 if (isVRButton)
                 {
-                    // Play native click sound/feedback if available
-                    if (clickedButton != null)
-                    {
-                        MethodInfo playSoundMethod = typeof(UIButton).GetMethod("PlayClickSound", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                        if (playSoundMethod != null)
-                        {
-                            playSoundMethod.Invoke(clickedButton, null);
-                        }
-                    }
+                    // Play native click sound/feedback if available (cached lookup)
+                    VRPauseMenuManager.PlayCachedClickSound(clickedButton);
                     
                     // Only toggle panel if this is the main VR Options button (not sub-menu buttons)
                     // Sub-menu buttons have their own onClick handlers wired in OpenVRPanel()
@@ -2919,7 +2997,7 @@ for (int i = 0; i < _entries.Count; i++)
     /// so we patch it directly to call ToggleVRPanel() instead.
     /// We use a prefix so we can return false and prevent the original method from running,
     /// which would otherwise trigger the native pause menu action.
-    /// CRITICAL: Also blocks sub-menu buttons (World Scale, Back) to prevent native actions.
+    /// CRITICAL: Also blocks the 9 VR sub-menu buttons to prevent native actions.
     /// </summary>
     [HarmonyPatch(typeof(UIButton), "OnClick")]
     internal static class Patch_UIButton_OnClick
@@ -3006,7 +3084,7 @@ for (int i = 0; i < _entries.Count; i++)
                 }
                 
                 // Block all button clicks when panel is open or during suppress frames (but allow R3 to exit)
-                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
                 {
                     return false;
                 }
@@ -3077,12 +3155,19 @@ for (int i = 0; i < _entries.Count; i++)
             // CRITICAL FIX: Decrement suppress back frames counter every frame
             manager.DecrementSuppressBackFrames();
 
+            // Authoritative close path while the pause controller's Update
+            // runs: Escape and B (via HandleVRSubmenuInput) close here.
+            // VRPanelInputHandler.Update is only a fallback for frames where
+            // this Prefix does not run (e.g. controller disabled); both call
+            // CloseVRPanel(), which early-returns when !_panelOpen, so a
+            // double close is harmless.
             // CRITICAL FIX: Check for Escape key FIRST before any early returns
             // This ensures Escape always works to close VR panel, even during suppress frames
             bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
             // Single read per frame: VRControllers.Right is a struct copy, so
             // re-reading .StickClick in each guard below would re-copy it.
-            bool r3Pressed = VRControllers.Right.StickClick;
+            // Guard on Connected so a stale/unpolled Hand cannot fake R3.
+            bool r3Pressed = VRControllers.Right.Connected && VRControllers.Right.StickClick;
 
             // CRITICAL FIX: Block native close/resume when suppress frames are active and R3 is not pressed
             // This prevents the pause book from closing immediately after pressing B in VR Options
@@ -3278,13 +3363,18 @@ for (int i = 0; i < _entries.Count; i++)
 
         private void Update()
         {
+            // Fallback close path: Patch_UIPauseMenuController_Update.Prefix
+            // is authoritative when the pause controller's Update runs; this
+            // handler covers frames where it does not (and InControl
+            // B/Cancel). CloseVRPanel() is idempotent via !_panelOpen.
             // CRITICAL FIX: Check for Escape key FIRST, before any early returns
             // This ensures Escape always works to close VR panel, even during suppress frames
             bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
             VRPauseMenuManager manager = Manager;
             // Single read per frame: VRControllers.Right is a struct copy, so
             // re-reading .StickClick in each guard below would re-copy it.
-            bool r3Pressed = VRControllers.Right.StickClick;
+            // Guard on Connected so a stale/unpolled Hand cannot fake R3.
+            bool r3Pressed = VRControllers.Right.Connected && VRControllers.Right.StickClick;
 
             // Auto-close cleanup must run BEFORE the _panelOpen/_suppressBackFrames
             // early return below: if the pause controller was destroyed while the
@@ -3427,7 +3517,7 @@ for (int i = 0; i < _entries.Count; i++)
             VRPauseMenuManager manager = VRPauseMenuManager.Instance;
 
             // Block PlayableDirector.Play when panel is open, during suppress frames, and B button is not held
-            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
             {
                 // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive).
                 // Zero-allocation: IndexOf(OrdinalIgnoreCase) on the original name instead of
@@ -3473,7 +3563,7 @@ for (int i = 0; i < _entries.Count; i++)
             VRPauseMenuManager manager = VRPauseMenuManager.Instance;
             
             // Block OnClick when panel is open, during suppress frames, and right stick click is not held
-            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
             {
                 return false; // Prevent original method from running
             }

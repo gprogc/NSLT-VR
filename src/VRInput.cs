@@ -470,6 +470,18 @@ namespace NSLTVR
             }
         }
 
+        // Drops the static costume-camera cache so a disposed device does not
+        // retain a Camera from a previous scene. Scene-change invalidation in
+        // IsCostumeSelectionActive() remains the normal path; this is only
+        // for teardown. Safe to call when no scan has run yet.
+        internal static void ClearCostumeCache()
+        {
+            _cachedCostumeCam1 = null;
+            _cachedCostumeCam2 = null;
+            _costumeSceneBuildIndex = -1;
+            _costumeNextScanTime = -1f;
+        }
+
         protected override void Vibrate(float leftMotor, float rightMotor)
         {
             VRControllers.SetRumble(leftMotor, rightMotor);
@@ -570,26 +582,38 @@ namespace NSLTVR
             }
             Texture2D ext = null;
             RenderTexture rt = null;
+            Texture2D tex = null;
+            RenderTexture prev = null;
+            bool activeSet = false;
             try
             {
                 int w = Math.Max(16, XRSettings.eyeTextureWidth), h = Math.Max(16, XRSettings.eyeTextureHeight);
                 ext = Texture2D.CreateExternalTexture(w, h, TextureFormat.RGBA32, false, false, srv);
                 rt = RenderTexture.GetTemporary(1024, 1024, 0, RenderTextureFormat.ARGB32);
                 Graphics.Blit(ext, rt);
-                var prev = RenderTexture.active;
+                prev = RenderTexture.active;
                 RenderTexture.active = rt;
-                var tex = new Texture2D(1024, 1024, TextureFormat.ARGB32, false);
+                activeSet = true;
+                tex = new Texture2D(1024, 1024, TextureFormat.ARGB32, false);
                 tex.ReadPixels(new Rect(0, 0, 1024, 1024), 0, 0);
                 var px = tex.GetPixels32();
                 for (int i = 0; i < px.Length; i++) px[i].a = 255;
                 tex.SetPixels32(px);
                 tex.Apply();
-                RenderTexture.active = prev;
-                System.IO.File.WriteAllBytes(path, ImageConversion.EncodeToPNG(tex));
+                // Encode before destroying: EncodeToPNG reads the texture synchronously, so the
+                // native 1024x1024 texture can be freed immediately afterwards instead of being
+                // left alive until Unity's end-of-frame deferred Destroy. Do not cache/reuse it:
+                // captures are infrequent (F12 / 10s auto), and a retained texture would pin
+                // ~4MB for the process lifetime and risk stale pixels on a failed ReadPixels.
+                byte[] png = ImageConversion.EncodeToPNG(tex);
                 UnityEngine.Object.Destroy(tex);
+                tex = null;
+                System.IO.File.WriteAllBytes(path, png);
             }
             finally
             {
+                if (activeSet) RenderTexture.active = prev;
+                if (tex != null) UnityEngine.Object.Destroy(tex);
                 if (rt != null) RenderTexture.ReleaseTemporary(rt);
                 if (ext != null) UnityEngine.Object.Destroy(ext);
                 comp.ReleaseMirrorTextureD3D11(srv);
@@ -630,6 +654,32 @@ namespace NSLTVR
 
         public void Dispose()
         {
+            // Detach the virtual gamepad before dropping the reference: a
+            // still-attached device keeps polling VRControllers.Poll() and
+            // holding this manager's device alive after teardown. Guarded
+            // because InputManager may already be torn down / never set up
+            // (IsSetup false) and DetachDevice must not run on a null device.
+            if (_device != null)
+            {
+                try
+                {
+                    if (InputManager.IsSetup && InputManager.Devices.Contains(_device))
+                        InputManager.DetachDevice(_device);
+                }
+                catch (Exception) { }
+                _device = null;
+            }
+            _loggedAttach = false;
+            _bothClicksWereDown = false;
+            _dashState = -1;
+            _focusState = -1;
+            _nextSteamVRStateCheck = -1f;
+            _nextHeadsetShot = 20f;
+            _headsetShotIndex = 0;
+            try { VRControllers.SetRumble(0f, 0f); } catch (Exception) { }
+            VRControllerDevice.ClearCostumeCache();
+            if (_leftGo != null) { UnityEngine.Object.Destroy(_leftGo); _leftGo = null; }
+            if (_rightGo != null) { UnityEngine.Object.Destroy(_rightGo); _rightGo = null; }
             if (_box != null) { UnityEngine.Object.Destroy(_box); _box = null; }
             if (_matLeft != null) { UnityEngine.Object.Destroy(_matLeft); _matLeft = null; }
             if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
@@ -639,6 +689,13 @@ namespace NSLTVR
         public void CreateControllerObjects(Transform rig, Shader shader)
         {
             if (shader == null) return;
+            // Re-entry (e.g. re-init without Dispose) must not leak the
+            // previous box/materials or orphan the previous hand objects.
+            if (_leftGo != null) { UnityEngine.Object.Destroy(_leftGo); _leftGo = null; }
+            if (_rightGo != null) { UnityEngine.Object.Destroy(_rightGo); _rightGo = null; }
+            if (_box != null) { UnityEngine.Object.Destroy(_box); _box = null; }
+            if (_matLeft != null) { UnityEngine.Object.Destroy(_matLeft); _matLeft = null; }
+            if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
             _box = BuildBox();
             _matLeft = VRController.OverlayMaterial(shader, Texture2D.whiteTexture, 4002);
             _mat = VRController.OverlayMaterial(shader, Texture2D.whiteTexture, 4002);

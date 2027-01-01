@@ -236,7 +236,7 @@ namespace NSLTVR
             {
                 // Before a scene's cameras ever render, make them all non-stereo. If a camera renders even once as a
                 // stereo camera, Unity permanently overwrites its field of view with the headset's (broke the pause book).
-                UnityEngine.SceneManagement.SceneManager.sceneLoaded += (scene, mode) => DemoteAllGameCameras();
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoadedDemoteCameras;
                 DemoteAllGameCameras();
             }
 
@@ -244,6 +244,14 @@ namespace NSLTVR
             DontDestroyOnLoad(go);
             go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<VRController>();
+        }
+
+        private void OnDestroy()
+        {
+            // Unsubscribe the static sceneLoaded handler added in Awake (only when
+            // !ExperimentalNativeVRCamera). Unsubscribing when never subscribed is a
+            // no-op, so this is safe for every startup path (flat / OwnVR / Baseline).
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoadedDemoteCameras;
         }
 
         // The installer lists the game in Steam's VR section (installer\SteamVRTag.cs, also compiled into this plugin).
@@ -270,6 +278,14 @@ namespace NSLTVR
             t.Start();
         }
 
+        // Named handler (not an anonymous lambda) so the subscription can be
+        // unsubscribed cleanly via SceneManager.sceneLoaded -= OnSceneLoadedDemoteCameras
+        // if the mod ever needs to detach it.
+        private static void OnSceneLoadedDemoteCameras(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            DemoteAllGameCameras();
+        }
+
         internal static void DemoteAllGameCameras()
         {
             foreach (var c in Resources.FindObjectsOfTypeAll<Camera>())
@@ -279,6 +295,15 @@ namespace NSLTVR
             }
         }
 
+        // Null-safe config persistence: Instance/Config may be gone during shutdown.
+        internal static void SaveConfig()
+        {
+            Plugin instance = Instance;
+            if (instance != null && instance.Config != null) instance.Config.Save();
+        }
+
+        // Note: BaselineStage == 4 (OwnVR) intentionally leaves XRSettings off, so
+        // XR-gated graphics patches (which check XRSettings.enabled) won't run in that mode.
         internal static bool VRActive
         {
             get { return EnableVR.Value && XRSettings.loadedDeviceName == "OpenVR"; }

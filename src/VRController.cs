@@ -119,7 +119,42 @@ namespace NSLTVR
             Application.onBeforeRender -= OnBeforeRender;
             Camera.onPreCull -= OnAnyPreCull;
             Camera.onPostRender -= OnAnyPostRender;
-            _input.Dispose();
+            if (_input != null) _input.Dispose();
+
+            // Release/destroy every asset created in Start/CreateUiCapture/CreateRig/
+            // CreateOverlayObjects so nothing leaks if this component is destroyed
+            // (e.g. on quit or a forced reload) instead of living for the whole session.
+            if (_uiTex != null) { _uiTex.Release(); UnityEngine.Object.Destroy(_uiTex); _uiTex = null; }
+            for (int i = 0; i < _eyeTex.Length; i++)
+            {
+                if (_eyeTex[i] != null) { _eyeTex[i].Release(); UnityEngine.Object.Destroy(_eyeTex[i]); _eyeTex[i] = null; }
+            }
+            for (int i = 0; i < _presentMats.Length; i++)
+            {
+                if (_presentMats[i] != null) { UnityEngine.Object.Destroy(_presentMats[i]); _presentMats[i] = null; }
+            }
+            for (int i = 0; i < _presentMeshes.Length; i++)
+            {
+                if (_presentMeshes[i] != null) { UnityEngine.Object.Destroy(_presentMeshes[i]); _presentMeshes[i] = null; }
+            }
+            // _quad is shared (sharedMesh) by _fadeGo and _panelGo; destroy it once.
+            if (_quad != null) { UnityEngine.Object.Destroy(_quad); _quad = null; }
+            if (_panelMat != null) { UnityEngine.Object.Destroy(_panelMat); _panelMat = null; }
+            if (_fadeMat != null) { UnityEngine.Object.Destroy(_fadeMat); _fadeMat = null; }
+
+            // Destroy the DontDestroyOnLoad GameObjects owned by the rig/UI capture.
+            // Children (presenters, overlay objects, direct-mode eye cameras) are
+            // destroyed with their parents; standalone eye cameras are not.
+            for (int i = 0; i < _eyeCams.Length; i++)
+            {
+                // Only destroy standalone eye cameras; children of _rig are destroyed with _rig below.
+                if (_eyeCams[i] != null && (_rig == null || _eyeCams[i].transform.parent != _rig.transform)) { UnityEngine.Object.Destroy(_eyeCams[i].gameObject); _eyeCams[i] = null; }
+            }
+            if (_uiClearCam != null) { UnityEngine.Object.Destroy(_uiClearCam.gameObject); _uiClearCam = null; }
+            if (_uiCanvasCam != null) { UnityEngine.Object.Destroy(_uiCanvasCam.gameObject); _uiCanvasCam = null; }
+            if (_trackingRoot != null) { UnityEngine.Object.Destroy(_trackingRoot); _trackingRoot = null; }
+            if (_rig != null) { UnityEngine.Object.Destroy(_rig); _rig = null; }
+            if (_opaqueBlack != null) { UnityEngine.Object.Destroy(_opaqueBlack); _opaqueBlack = null; }
         }
 
         // ------------------------------------------------------------------ setup

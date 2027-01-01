@@ -86,6 +86,7 @@ namespace NSLTVR
         private System.Reflection.FieldInfo _cachedEnabledField = null;
         private System.Reflection.FieldInfo _cachedModeField = null;
         private bool _aaComponentsCached = false;
+        private bool _aaParseWarned = false;
         
         // Debounce/cooldown for RenderTexture recreation to prevent rapid changes
         private float _lastRtRecreateTime = -100f;
@@ -653,11 +654,18 @@ namespace NSLTVR
                     _origCullingMask = best.cullingMask;
                     _origClearFlags = best.clearFlags;
                     
-                    // Reset cached Antialiasing components when game camera changes
+                    // Reset cached Antialiasing components when game camera changes.
+                    // FieldInfo caches must be reset too: they belong to the old
+                    // source component's type and would otherwise be applied to
+                    // a new source/eye component of a different type.
                     _aaComponentsCached = false;
                     _cachedSrcAa = null;
                     _cachedEyeAaL = null;
                     _cachedEyeAaR = null;
+                    _cachedAaFields = null;
+                    _cachedEnabledField = null;
+                    _cachedModeField = null;
+                    _aaParseWarned = false;
                 }
                 ScanUi();
                 KeepOverlayOffDesktop();
@@ -1213,9 +1221,17 @@ namespace NSLTVR
         private static ulong s_overlay;
         private static IntPtr s_uiTexPtr;
         private bool _overlayShown;
+        // Guards against a second CreateLoadingOverlay() leaking the first
+        // handle (InitVR is the only caller today, but a re-entry would
+        // otherwise orphan the previous overlay in SteamVR).
+        private static bool s_overlayCreated;
+        // Set before DestroyOverlay so the watchdog cannot re-show a handle
+        // that is being torn down; cleared only by a successful re-create.
+        private static volatile bool s_overlayDestroying;
 
         private void CreateLoadingOverlay()
         {
+            if (s_overlayCreated || s_overlay != 0) return;
             try
             {
                 if (OpenVR.Overlay == null)
@@ -1224,9 +1240,11 @@ namespace NSLTVR
                     s_overlay = 0;
                     return;
                 }
-                
+
                 var e = OpenVR.Overlay.CreateOverlay("nsltvr.loading", "NSLT-VR loading screen", ref s_overlay);
                 if (e != EVROverlayError.None) { Plugin.Log.LogWarning("OWNVR loading overlay: " + e); s_overlay = 0; return; }
+                s_overlayCreated = true;
+                s_overlayDestroying = false;
                 OpenVR.Overlay.SetOverlayWidthInMeters(s_overlay, Mathf.Max(0.1f, Plugin.UiWidth.Value) * Mathf.Clamp(Plugin.TitleScreenScale.Value, 0.5f, 4f));
                 var b = new VRTextureBounds_t { uMin = 0f, uMax = 1f, vMin = 1f, vMax = 0f };   // Unity textures are bottom-up
                 OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
@@ -1239,7 +1257,64 @@ namespace NSLTVR
                     th.Start();
                 }
             }
-            catch (Exception ex) { Plugin.Log.LogWarning("OWNVR loading overlay failed: " + ex.Message); s_overlay = 0; }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("OWNVR loading overlay failed: " + ex.Message);
+                // A handle may have been created before the throw; destroy it
+                // rather than leaking it in SteamVR.
+                DestroyLoadingOverlay();
+            }
+        }
+
+        // Idempotent, render-thread-safe teardown of the SteamVR loading
+        // overlay. Callers must have already set s_quitting/_ok=false and
+        // synced the render thread (BeginQuit / OnDestroy do this before
+        // calling DisposeNativeResources, which calls this). Hides first so
+        // a visible overlay does not linger, then destroys the handle and
+        // zeroes every cached reference to it. Safe to call when no overlay
+        // was ever created, when OpenVR.Overlay is null, or repeatedly.
+        private static void DestroyLoadingOverlay()
+        {
+            if (s_overlay == 0) { s_overlayCreated = false; s_uiTexPtr = IntPtr.Zero; return; }
+            s_overlayDestroying = true;
+            s_rawArmed = false;
+            try
+            {
+                if (OpenVR.Overlay != null)
+                {
+                    try { OpenVR.Overlay.HideOverlay(s_overlay); } catch (Exception) { }
+                    try { OpenVR.Overlay.DestroyOverlay(s_overlay); } catch (Exception) { }
+                }
+            }
+            finally
+            {
+                s_overlay = 0;
+                s_uiTexPtr = IntPtr.Zero;
+                s_overlayCreated = false;
+                s_rawVisible = false;
+                s_freezeShows = 0;
+            }
+        }
+
+        // Shared reset for the transition-overlay static caches. Used by
+        // OnSceneLoaded and DisposeNativeResources so both paths drop the
+        // same references (including _overlayCanvas / _nextOverlayCanvasScan
+        // and each GraphicCache.NextRefresh, which the scene-load path
+        // previously left stale). Does not touch s_overlay: scene loads keep
+        // the overlay handle alive; only teardown destroys it.
+        private static void ClearTransitionOverlayCaches()
+        {
+            _loadingScreenGraphicCache.Clear();
+            _overlayCanvas = null;
+            _nextOverlayCanvasScan = 0f;
+            _loadingScreenGraphics.Root = null;
+            _loadingScreenGraphics.Graphics.Clear();
+            _loadingScreenGraphics.ChildCount = -1;
+            _loadingScreenGraphics.NextRefresh = 0f;
+            _overlayCanvasGraphics.Root = null;
+            _overlayCanvasGraphics.Graphics.Clear();
+            _overlayCanvasGraphics.ChildCount = -1;
+            _overlayCanvasGraphics.NextRefresh = 0f;
         }
 
         private static bool LoadingScreenUp()
@@ -1251,6 +1326,22 @@ namespace NSLTVR
         private static Dictionary<UnityEngine.UI.Graphic, bool> _loadingScreenGraphicCache = new Dictionary<UnityEngine.UI.Graphic, bool>();
         private static Canvas _overlayCanvas;
         private static float _nextOverlayCanvasScan;
+
+        // Cached GetComponentsInChildren<Graphic>(true) results for the two
+        // transition-overlay roots. Re-scanning every frame allocates an array
+        // (and walks the hierarchy) even when nothing changed; refresh only
+        // when the root changes, its direct child count changes, a cached
+        // graphic is destroyed, or the throttle interval elapses.
+        private sealed class GraphicCache
+        {
+            public Component Root;
+            public readonly List<UnityEngine.UI.Graphic> Graphics = new List<UnityEngine.UI.Graphic>();
+            public int ChildCount = -1;
+            public float NextRefresh;
+        }
+        private static readonly GraphicCache _loadingScreenGraphics = new GraphicCache();
+        private static readonly GraphicCache _overlayCanvasGraphics = new GraphicCache();
+        private const float GraphicCacheTTL = 0.25f;
 
         private static void UpdateLoadingScreenBackground(TransitionOverlayMode mode)
         {
@@ -1272,15 +1363,21 @@ namespace NSLTVR
                 foreach (var key in keysToRemove) _loadingScreenGraphicCache.Remove(key);
             }
             
-            // Process UiLoadingScreen
+            // Process UiLoadingScreen (cached graphic list; see RefreshGraphicCache).
             var ls = Playful.SuperLucky.Ui.UiLoadingScreen.Instance;
             if (ls != null)
             {
-                var graphics = ls.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
-                foreach (var g in graphics)
+                RefreshGraphicCache(_loadingScreenGraphics, ls);
+                foreach (var g in _loadingScreenGraphics.Graphics)
                 {
-                    ApplyTransitionOverlayGraphic(g, mode, true);
+                    if (g != null) ApplyTransitionOverlayGraphic(g, mode, true);
                 }
+            }
+            else if (_loadingScreenGraphics.Root != null)
+            {
+                _loadingScreenGraphics.Root = null;
+                _loadingScreenGraphics.Graphics.Clear();
+                _loadingScreenGraphics.ChildCount = -1;
             }
 
             // Process OverlayCanvas (hub level-transition canvas). Throttle the
@@ -1303,12 +1400,50 @@ namespace NSLTVR
 
             if (_overlayCanvas != null)
             {
-                var overlayGraphics = _overlayCanvas.GetComponentsInChildren<UnityEngine.UI.Graphic>(true);
-                foreach (var g in overlayGraphics)
+                RefreshGraphicCache(_overlayCanvasGraphics, _overlayCanvas);
+                foreach (var g in _overlayCanvasGraphics.Graphics)
                 {
-                    ApplyTransitionOverlayGraphic(g, mode, false);
+                    if (g != null) ApplyTransitionOverlayGraphic(g, mode, false);
                 }
             }
+            else if (_overlayCanvasGraphics.Root != null)
+            {
+                // _overlayCanvas was destroyed with the scene (Unity fake-null
+                // made the check above fail); drop the reference explicitly
+                // so the next discovery scan re-finds it.
+                _overlayCanvas = null;
+                _overlayCanvasGraphics.Root = null;
+                _overlayCanvasGraphics.Graphics.Clear();
+                _overlayCanvasGraphics.ChildCount = -1;
+                _overlayCanvasGraphics.NextRefresh = 0f;
+            }
+        }
+
+        // Refreshes a cached GetComponentsInChildren<Graphic>(true) list only
+        // when the root changed, its direct child count changed, a cached
+        // graphic was destroyed, or GraphicCacheTTL elapsed. The scan itself
+        // reuses the cached list (Clear + AddRange) instead of allocating a
+        // fresh array-backed list every frame.
+        private static void RefreshGraphicCache(GraphicCache cache, Component root)
+        {
+            if (root == null) return;
+            bool stale = !ReferenceEquals(cache.Root, root)
+                || cache.ChildCount != root.transform.childCount
+                || Time.realtimeSinceStartup >= cache.NextRefresh;
+            if (!stale)
+            {
+                foreach (var g in cache.Graphics)
+                {
+                    if (g == null) { stale = true; break; }
+                }
+            }
+            if (!stale) return;
+
+            cache.Root = root;
+            cache.ChildCount = root.transform.childCount;
+            cache.NextRefresh = Time.realtimeSinceStartup + GraphicCacheTTL;
+            cache.Graphics.Clear();
+            cache.Graphics.AddRange(root.GetComponentsInChildren<UnityEngine.UI.Graphic>(true));
         }
 
         // Shared per-graphic handling for UiLoadingScreen and OverlayCanvas.
@@ -1517,13 +1652,34 @@ namespace NSLTVR
         private static void FreezeWatchdog()
         {
             long limit = System.Diagnostics.Stopwatch.Frequency * 150 / 1000;   // 150 ms without a frame
-            while (!s_quitting)
+            while (!s_quitting && !s_overlayDestroying)
             {
                 System.Threading.Thread.Sleep(15);
+                // Re-check after the sleep: quit/destroy may have started
+                // while this thread was parked, and ShowOverlay on a handle
+                // being destroyed (or a zero handle) must never happen.
+                if (s_quitting || s_overlayDestroying || s_overlay == 0 || OpenVR.Overlay == null) continue;
                 if (!s_rawArmed || s_rawVisible) continue;
                 if (System.Diagnostics.Stopwatch.GetTimestamp() - System.Threading.Interlocked.Read(ref s_beat) < limit) continue;
-                try { OpenVR.Overlay.ShowOverlay(s_overlay); s_rawVisible = true; s_freezeShows++; } catch (Exception) { }
+                try
+                {
+                    if (s_quitting || s_overlayDestroying || s_overlay == 0) continue;
+                    OpenVR.Overlay.ShowOverlay(s_overlay);
+                    s_rawVisible = true;
+                    s_freezeShows++;
+                }
+                catch (Exception) { }
             }
+            // Clean exit: drop the armed flag and hide if we left the overlay
+            // visible, without retaining any reference to the handle. When
+            // teardown is in progress DestroyLoadingOverlay() owns the
+            // hide/destroy, so only hide here if it has not started.
+            s_rawArmed = false;
+            if (!s_overlayDestroying && s_rawVisible && s_overlay != 0 && OpenVR.Overlay != null)
+            {
+                try { OpenVR.Overlay.HideOverlay(s_overlay); } catch (Exception) { }
+            }
+            s_rawVisible = false;
         }
 
         private void UpdateLoadingOverlayWine(bool want, Vector3 headPos, Quaternion headRot)
@@ -1725,8 +1881,11 @@ namespace NSLTVR
             // different place in each eye. Off for the VR eyes only; the game sets it again every Update.
             if (!Plugin.SeeThroughSilhouette.Value) Shader.SetGlobalFloat("_GlobalSeeThroughValue", 0f);
             
-            // Cache Antialiasing components and reflection fields once to avoid per-frame overhead
-            if (!_aaComponentsCached && _game3d != null)
+            // Cache Antialiasing components and reflection fields once to avoid per-frame overhead.
+            // Missing "enabled"/"mode" fields degrade to no-op (guarded below); a
+            // missing source component leaves the cache unbuilt and retries next frame.
+            if (!_aaComponentsCached && _game3d != null && _eyes != null && _eyes.Length >= 2
+                && _eyes[0] != null && _eyes[1] != null)
             {
                 _cachedSrcAa = _game3d.GetComponent("Antialiasing");
                 if (_cachedSrcAa != null)
@@ -1736,7 +1895,7 @@ namespace NSLTVR
                         System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
                     _cachedEnabledField = srcType.GetField("enabled");
                     _cachedModeField = srcType.GetField("mode");
-                    
+
                     // Cache and initialize left eye component
                     _cachedEyeAaL = _eyes[0].GetComponent("Antialiasing");
                     if (_cachedEyeAaL == null)
@@ -1748,7 +1907,7 @@ namespace NSLTVR
                             catch { }
                         }
                     }
-                    
+
                     // Cache and initialize right eye component
                     _cachedEyeAaR = _eyes[1].GetComponent("Antialiasing");
                     if (_cachedEyeAaR == null)
@@ -1760,7 +1919,7 @@ namespace NSLTVR
                             catch { }
                         }
                     }
-                    
+
                     _aaComponentsCached = true;
                 }
             }
@@ -1781,29 +1940,41 @@ namespace NSLTVR
                     c.farClipPlane = _game3d.farClipPlane;
                     c.depthTextureMode = _game3d.depthTextureMode;   // water/shiny shaders read the depth texture
                     
-                    // Apply cached Antialiasing settings
+                    // Apply cached Antialiasing settings. Null/empty config
+                    // degrades to Off; an unparseable mode (e.g. "DLAA" not in
+                    // the game's enum) disables the eye component instead of
+                    // silently leaving the previous mode active.
                     if (_cachedSrcAa != null && _aaComponentsCached)
                     {
                         Component eyeAa = (i == 0) ? _cachedEyeAaL : _cachedEyeAaR;
                         if (eyeAa != null)
                         {
                             string aaMode = Plugin.EyeAntiAliasing.Value;
-                            if (string.Equals(aaMode, "Off", StringComparison.OrdinalIgnoreCase))
+                            if (string.IsNullOrEmpty(aaMode) || string.Equals(aaMode, "Off", StringComparison.OrdinalIgnoreCase))
                             {
                                 if (_cachedEnabledField != null) _cachedEnabledField.SetValue(eyeAa, false);
                             }
-                            else
+                            else if (_cachedModeField != null && _cachedModeField.FieldType.IsEnum)
                             {
-                                if (_cachedEnabledField != null) _cachedEnabledField.SetValue(eyeAa, true);
-                                if (_cachedModeField != null)
+                                bool parsed = false;
+                                try
                                 {
-                                    try
-                                    {
-                                        var modeValue = Enum.Parse(_cachedModeField.FieldType, aaMode, true);
-                                        _cachedModeField.SetValue(eyeAa, modeValue);
-                                    }
-                                    catch { }
+                                    var modeValue = Enum.Parse(_cachedModeField.FieldType, aaMode, true);
+                                    _cachedModeField.SetValue(eyeAa, modeValue);
+                                    parsed = true;
                                 }
+                                catch { }
+                                if (_cachedEnabledField != null) _cachedEnabledField.SetValue(eyeAa, parsed);
+                                if (!parsed && !_aaParseWarned)
+                                {
+                                    _aaParseWarned = true;
+                                    Plugin.Log.LogWarning("OWNVR: EyeAntiAliasing '" + aaMode + "' not in game enum; eye AA disabled.");
+                                }
+                            }
+                            else if (_cachedEnabledField != null)
+                            {
+                                // No usable mode field: leave the component disabled rather than guessing.
+                                _cachedEnabledField.SetValue(eyeAa, false);
                             }
                         }
                     }
@@ -1909,8 +2080,13 @@ namespace NSLTVR
         private readonly List<Camera> _uiCams = new List<Camera>();
         private readonly HashSet<int> _logged = new HashSet<int>();
         private GameObject _panel;
+        // Tracked separately from _panel's MeshRenderer so DisposeNativeResources()
+        // can detach/destroy it even if CreateUi() aborts after creating it or
+        // _panel was already destroyed through another path.
+        private Material _panelMaterial;
         private bool _panelInit;
         private bool _nativeResourcesDisposed;
+        private bool _inputDisposed;
         private Vector3 _panelAnchor;
         private float _panelYaw, _panelTargetYaw;
 
@@ -1929,6 +2105,7 @@ namespace NSLTVR
 
             Shader ui = Shader.Find("UI/Default");
             var mat = VRController.OverlayMaterial(ui, _uiTex, 4001);   // drawn on top of the world
+            _panelMaterial = mat;   // track before any later step can abort
             var mesh = new Mesh();
             mesh.vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f), new Vector3(0.5f, 0.5f, 0f), new Vector3(0.5f, -0.5f, 0f) };
             mesh.uv = new[] { new Vector2(0f, 0f), new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(1f, 0f) };
@@ -2356,23 +2533,96 @@ namespace NSLTVR
             if (s_quitting) return;
             s_quitting = true;
             QuitTrace("BeginQuit " + why);
-            if (s_instance == null || !s_instance._ok) return;   // never connected to SteamVR: normal exit, no safety net
+            if (s_instance == null || !s_instance._ok)
+            {
+                // Never connected (or init aborted after CreateLoadingOverlay):
+                // no frames were submitted, so destroying a possibly-created
+                // overlay handle here is safe and prevents a SteamVR leak.
+                DestroyLoadingOverlay();
+                return;
+            }
             StartExitSafetyNet();
             Plugin.Log.LogInfo("OWNVR: quitting (" + why + "), stopped submitting frames.");
             s_instance._ok = false;
             s_instance.StopAllCoroutines();
             try { if (s_overlay != 0) OpenVR.Overlay.HideOverlay(s_overlay); } catch (Exception) { }
+            // Detach both eye cameras from their render textures before the
+            // render-thread sync so no eye camera can render into a texture
+            // that is about to be released/destroyed.
             for (int i = 0; i < 2; i++)
                 if (s_instance._eyes[i] != null) s_instance._eyes[i].targetTexture = null;
-            // Queue the shutdown on the render thread, then wait for it (GetNativeTexturePtr syncs with that thread).
-            GL.IssuePluginEvent(s_fnPtr, 2);
-            if (s_instance._rt[0] != null) s_instance._rt[0].GetNativeTexturePtr();
+            // s_quitting was set at the top of BeginQuit(), before this sync.
+            s_instance.SyncRenderThreadAndShutdown();
             QuitTrace("render thread synced");
-            for (int i = 0; i < 2; i++)
-                if (s_instance._rt[i] != null) { s_instance._rt[i].Release(); s_instance._rt[i] = null; }
+            // Only now, with the render thread synced and _ok/s_quitting set so
+            // RenderFrame() queues no more frames, release AND destroy the eye
+            // textures (Release alone leaked the managed RenderTexture objects).
+            s_instance.DestroyEyeRenderTextures();
             QuitTrace("eye textures released");
+            // Single-owner input teardown: OnDestroy() calls DisposeInputOnce()
+            // again, but the guard makes the second call a no-op.
+            s_instance.DisposeInputOnce();
+            // DisposeNativeResources() also disposes _hands, now safely after
+            // the render-thread sync instead of racing it from OnDestroy().
             s_instance.DisposeNativeResources();
             QuitTrace("native resources disposed");
+        }
+
+        // Shared render-thread shutdown used by BeginQuit() and OnDestroy().
+        // Callers must set s_quitting = true and _ok = false BEFORE calling,
+        // so no new frame is queued while event 2 runs. GetNativeTexturePtr()
+        // is only a sync barrier on a created texture: calling it on a null
+        // or uncreated RenderTexture throws / syncs nothing, so skip it when
+        // no eye texture was ever created (nothing in flight to sync).
+        private void SyncRenderThreadAndShutdown()
+        {
+            if (s_fnPtr == IntPtr.Zero) return;
+            GL.IssuePluginEvent(s_fnPtr, 2);
+            // Unity 2017.4 has no RenderTexture.isCreated. s_tex[i] is only
+            // assigned after _rt[i].Create() + GetNativeTexturePtr() (see
+            // InitVR / RenderFrame resize path) and is zeroed by
+            // DestroyEyeRenderTextures(), so a non-zero s_tex[i] is the
+            // 2017.4-compatible "created" signal.
+            for (int i = 0; i < 2; i++)
+            {
+                if (_rt[i] != null && s_tex[i] != IntPtr.Zero)
+                {
+                    _rt[i].GetNativeTexturePtr();
+                    break;
+                }
+            }
+        }
+
+        // Idempotent _input teardown: BeginQuit() and OnDestroy() both call
+        // this; only the first call disposes.
+        private void DisposeInputOnce()
+        {
+            if (_inputDisposed) return;
+            _inputDisposed = true;
+            try { _input.Dispose(); } catch (Exception) { }
+        }
+
+        // Detaches both eye RenderTextures from their cameras, releases and
+        // destroys them, and clears the cached native pointers. Idempotent:
+        // BeginQuit() calls it after the render-thread sync and
+        // DisposeNativeResources() calls it again as a fallback for teardown
+        // paths that never went through BeginQuit(). Callers must ensure no
+        // frame is in flight first (BeginQuit sets _ok=false / s_quitting and
+        // syncs via GL.IssuePluginEvent + GetNativeTexturePtr; the fallback
+        // only runs when _ok was never set or BeginQuit already ran).
+        private void DestroyEyeRenderTextures()
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                if (_eyes[i] != null) _eyes[i].targetTexture = null;
+                if (_rt[i] != null)
+                {
+                    _rt[i].Release();
+                    UnityEngine.Object.Destroy(_rt[i]);
+                    _rt[i] = null;
+                }
+                s_tex[i] = IntPtr.Zero;
+            }
         }
 
         // Releases the UI panel's native resources (textures, panel mesh/material, UI cameras).
@@ -2383,6 +2633,18 @@ namespace NSLTVR
         {
             if (_nativeResourcesDisposed) return;
             _nativeResourcesDisposed = true;
+
+            // Eye textures first, then ghost hands: both teardown paths share
+            // this ordering, and BeginQuit() has already synced the render
+            // thread before reaching here, so neither races a live submit.
+            DestroyEyeRenderTextures();
+            if (_hands != null) _hands.Dispose();
+            _hands = null;
+            // Destroy the SteamVR loading overlay after the render-thread
+            // sync (BeginQuit/OnDestroy) and before _uiTex is released
+            // below: the overlay still references _uiTex's native pointer
+            // via s_uiTexPtr, so it must be destroyed first. Idempotent.
+            DestroyLoadingOverlay();
 
             // Detach the panel's shared assets before destroying the GameObject so the
             // explicit Destroy() calls below are the ones that free them.
@@ -2398,12 +2660,25 @@ namespace NSLTVR
                 Renderer rend = _panel.GetComponent<Renderer>();
                 if (rend != null && rend.sharedMaterial != null)
                 {
-                    Material mat = rend.sharedMaterial;
+                    // Prefer the tracked material; fall back to whatever the
+                    // renderer still holds (e.g. if CreateUi() was re-entered).
+                    Material mat = _panelMaterial != null ? _panelMaterial : rend.sharedMaterial;
                     rend.sharedMaterial = null;
                     UnityEngine.Object.Destroy(mat);
+                    if (mat == _panelMaterial) _panelMaterial = null;
                 }
                 UnityEngine.Object.Destroy(_panel);
                 _panel = null;
+            }
+
+            // _panel may already be gone (destroyed via another path) or
+            // CreateUi() may have aborted after creating the material but
+            // before assigning it to a renderer: the tracked reference is
+            // the only reliable handle left, so destroy it here too.
+            if (_panelMaterial != null)
+            {
+                UnityEngine.Object.Destroy(_panelMaterial);
+                _panelMaterial = null;
             }
 
             // Destroy UI cameras before _uiTex: they all render into it.
@@ -2432,7 +2707,7 @@ namespace NSLTVR
             _logged.Clear();
             _seenCams.Clear();
             _seenCanvases.Clear();
-            _loadingScreenGraphicCache.Clear();
+            ClearTransitionOverlayCaches();
         }
 
         private void Awake()
@@ -2461,19 +2736,42 @@ namespace NSLTVR
             // Restore character renderers on scene change
             RestoreCharacterRenderers();
             
-            // Hide overlay and clear caches on scene load
+            // Hide overlay and clear caches on scene load (handle stays
+            // alive across scenes; only teardown destroys it).
             if (s_overlay != 0 && OpenVR.Overlay != null)
             {
                 OpenVR.Overlay.HideOverlay(s_overlay);
             }
             _overlayShown = false;
-            _loadingScreenGraphicCache.Clear();
-            _overlayCanvas = null;
-            _nextOverlayCanvasScan = 0f;
+            ClearTransitionOverlayCaches();
             _grabPass.Clear();
             _grabPassHidden.Clear();
             _grabPassSet.Clear();
             _nextGrabScan = 0f;
+
+            // Prune scene-scoped tracking: the previous scene's cameras,
+            // canvases and renderers are destroyed on load, so their
+            // InstanceIDs (and any UnityEngine.Object keys) would otherwise
+            // be retained forever and could collide with a new scene's
+            // objects. _uiCams/_scanCanvases are repopulated by ScanUi()
+            // (Camera.allCameras / FindObjectsOfType<Canvas>), and
+            // _uiOrigDepth is re-seeded from each live camera's depth on
+            // first sight in KeepUiCamerasOnPanel(). _logged/_seenCams/
+            // _seenCanvases are one-shot "already logged" guards, so
+            // clearing them only re-enables first-sight logging for the
+            // new scene. _canvasCams is deliberately kept: its cameras are
+            // DontDestroyOnLoad UI cameras keyed by depth/FOV, not by
+            // scene object, and are destroyed only in
+            // DisposeNativeResources().
+            _uiOrigDepth.Clear();
+            _logged.Clear();
+            _seenCams.Clear();
+            _seenCanvases.Clear();
+            for (int i = _uiCams.Count - 1; i >= 0; i--)
+                if (_uiCams[i] == null) _uiCams.RemoveAt(i);
+            for (int i = _scanCanvases.Count - 1; i >= 0; i--)
+                if (_scanCanvases[i] == null) _scanCanvases.RemoveAt(i);
+            _nextCanvasScan = 0f;
             
             Plugin.Log.LogInfo(string.Format("[VR] Scene loaded event: '{0}' (buildIndex={1}), mode={2}, reset playability latch",
                 scene.name, scene.buildIndex, mode));
@@ -2496,8 +2794,25 @@ namespace NSLTVR
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
             Camera.onPreCull -= OnAnyPreCull;
             Camera.onPostRender -= OnAnyPostRender;
-            if (_hands != null) _hands.Dispose();
-            _input.Dispose();
+            // Fallback teardown for paths that never went through BeginQuit():
+            // stop queuing frames and sync the render thread before
+            // DisposeNativeResources() destroys the eye textures / _hands,
+            // so neither races a live Submit/WaitGetPoses. When BeginQuit()
+            // already ran, s_quitting is set and this is a no-op.
+            // Always mark quitting first, even if BeginQuit() already ran or
+            // _ok was never set, so late OnRenderEvent calls are ignored.
+            s_quitting = true;
+            if (_ok)
+            {
+                _ok = false;
+                try { if (s_overlay != 0) OpenVR.Overlay.HideOverlay(s_overlay); } catch (Exception) { }
+                for (int i = 0; i < 2; i++)
+                    if (_eyes[i] != null) _eyes[i].targetTexture = null;
+                SyncRenderThreadAndShutdown();
+            }
+            DisposeInputOnce();
+            // _hands?.Dispose() runs inside DisposeNativeResources(), after
+            // the render-thread sync above (or BeginQuit's), not here.
             DisposeNativeResources();
             // Never leave the desktop camera suppressed if we are torn down mid-frame.
             if (_desktopMirrored && _game3d != null)
