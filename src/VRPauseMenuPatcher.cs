@@ -1,4 +1,4 @@
-// NSLT-VR: VR Options menu injection into the game's pause menu.
+﻿// NSLT-VR: VR Options menu injection into the game's pause menu.
 // Adds a "VR Options" button to the pause menu that opens an interactive sub-panel
 // for live tuning of VR settings via VR controllers and gamepad.
 using System;
@@ -47,15 +47,15 @@ namespace NSLTVR
         private UIButton _transitionOverlayButton;
         private UIButton _statusHudButton;
         private UIButton _cameraIntroButton;
-        private TextMeshPro _worldScaleLabel;
-        private TextMeshPro _cameraModeLabel;
-        private TextMeshPro _snapAngleLabel;
-        private TextMeshPro _desktopViewLabel;
-        private TextMeshPro _renderScaleLabel;
-        private TextMeshPro _antiAliasingLabel;
-        private TextMeshPro _transitionOverlayLabel;
-        private TextMeshPro _statusHudLabel;
-        private TextMeshPro _cameraIntroLabel;
+        private TMP_Text _worldScaleLabel;
+        private TMP_Text _cameraModeLabel;
+        private TMP_Text _snapAngleLabel;
+        private TMP_Text _desktopViewLabel;
+        private TMP_Text _renderScaleLabel;
+        private TMP_Text _antiAliasingLabel;
+        private TMP_Text _transitionOverlayLabel;
+        private TMP_Text _statusHudLabel;
+        private TMP_Text _cameraIntroLabel;
         
         // World Scale preset values for interactive selector
         private static readonly float[] worldScalePresets = { 1f, 3f, 5f, 8f, 10f, 12f, 15f, 20f, 25f };
@@ -68,7 +68,7 @@ namespace NSLTVR
 
         // Snap Angle preset values for interactive selector
         private static readonly float[] snapAnglePresets = { 5f, 10f, 15f, 20f, 30f, 45f, 60f, 90f };
-        private int _currentSnapAnglePresetIndex = 4; // Default to 30° (index 4) to match Plugin.SnapAngle default
+        private int _currentSnapAnglePresetIndex = 4; // Default to 30 degrees (index 4) to match Plugin.SnapAngle default
 
         // Desktop View preset values for interactive selector
         private static readonly DesktopViewMode[] desktopViewPresets = { DesktopViewMode.Mirror, DesktopViewMode.Spectator };
@@ -111,6 +111,10 @@ namespace NSLTVR
         // This prevents UIPauseMenuController's native B/Back handler from also triggering resume/close
         internal int _suppressBackFrames = 0;
 
+        // Set by Cycle* helpers when a config value actually changes; consumed by
+        // CloseVRPanel() so Config.Save() runs only when the panel session dirtied state.
+        private bool _vrSettingsDirty;
+
         // CRITICAL FIX: Guard flag to prevent VRPauseMenuLifecycleWatcher.OnDisable from clearing
         // _originalPauseMenuButtons while CloseVRPanel() is actively running.
         private static bool _isClosingPanel;
@@ -120,17 +124,244 @@ namespace NSLTVR
         // Set to true during Timeline page-flip animations to ignore lifecycle callbacks.
         private static bool _isTimelineFlipping;
 
+        // Active RescanHeadersAfterFlip / ClearTimelineFlipFlagAfterDelay coroutines, so
+        // ClearSceneReferences()/OnDestroy() can stop them instead of letting them touch
+        // cleared scene references after teardown. _isTearingDown is a second guard for
+        // coroutines that resume after a yield during teardown.
+        private readonly List<Coroutine> _trackedCoroutines = new List<Coroutine>();
+        private bool _isTearingDown;
+
         // Multi-header tracking: collect ALL TMP_Text headers matching "main menu" or "pause menu"
         private class HeaderInfo
         {
             public TMPro.TMP_Text tmpText;
+            public Text uiText;
             public string originalText;
             public List<Component> iLocComponents = new List<Component>();
         }
         private List<HeaderInfo> _collectedHeaders = new List<HeaderInfo>();
+
+        // Hierarchy guard: header / I2.Loc mutation must only ever touch objects
+        // inside the active pause menu. A transform is in scope only if it is
+        // under pauseMenuController.transform.root or under the
+        // UI/UIPawsMenu/Visual/Book subtree resolved from that root. Fails
+        // closed (false) when the controller/root is unavailable, so a stale
+        // or scene-wide search can never mutate unrelated UI.
+        private static bool IsTransformInPauseMenuHierarchy(Transform t, Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
+        {
+            if (t == null || pauseMenuController == null || pauseMenuController.transform == null) return false;
+            Transform root = pauseMenuController.transform.root;
+            if (root == null) return false;
+            Transform cursor = t;
+            while (cursor != null)
+            {
+                if (cursor == root) return true;
+                cursor = cursor.parent;
+            }
+            Transform book = root.Find("UI/UIPawsMenu/Visual/Book");
+            if (book == null) return false;
+            cursor = t;
+            while (cursor != null)
+            {
+                if (cursor == book) return true;
+                cursor = cursor.parent;
+            }
+            return false;
+        }
+
+        private static bool IsComponentInPauseMenuHierarchy(Component comp, Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
+        {
+            if (comp == null || comp.transform == null) return false;
+            return IsTransformInPauseMenuHierarchy(comp.transform, pauseMenuController);
+        }
+
+        // Collects I2.Loc components on the header's own GameObject only
+        // (no GetComponentsInChildren walk, which could escape the header).
+        private static void CollectHeaderILocComponents(HeaderInfo header, Component textComponent)
+        {
+            if (header == null || textComponent == null || textComponent.gameObject == null) return;
+            Component[] comps = textComponent.gameObject.GetComponents<Component>();
+            if (comps == null) return;
+            for (int i = 0; i < comps.Length; i++)
+            {
+                Component comp = comps[i];
+                if (comp == null) continue;
+                string fullName = comp.GetType().FullName;
+                if (fullName != null && fullName.StartsWith("I2.Loc", StringComparison.Ordinal))
+                {
+                    header.iLocComponents.Add(comp);
+                }
+            }
+        }
+
+        private static void DisableHeaderILocComponents(HeaderInfo header)
+        {
+            if (header == null || header.iLocComponents == null) return;
+            for (int i = 0; i < header.iLocComponents.Count; i++)
+            {
+                Behaviour behaviour = header.iLocComponents[i] as Behaviour;
+                if (behaviour != null) behaviour.enabled = false;
+            }
+        }
+
+        private static void ReEnableHeaderILocComponents(HeaderInfo header)
+        {
+            if (header == null || header.iLocComponents == null) return;
+            for (int i = 0; i < header.iLocComponents.Count; i++)
+            {
+                Behaviour behaviour = header.iLocComponents[i] as Behaviour;
+                if (behaviour != null) behaviour.enabled = true;
+            }
+        }
         
         // Cached UIList reference for performance
         private UIList _cachedUIList;
+
+        // Typed pause-menu controller cache (avoids repeated FindObjectOfType in Open/Close/GetUIListSelectedIndex).
+        private Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController _cachedPauseMenuController;
+
+        // Cached reflection handles (resolved once, lazily; null means "not found" after first resolution).
+        private static bool _reflectionCacheReady;
+        private static FieldInfo _cachedButtonLabelField;
+        private static FieldInfo[] _cachedUIButtonDelegateFields;
+        private static FieldInfo[] _cachedUIButtonUnityEventFields;
+        private static FieldInfo _cachedSfxOnClickField;
+        private static PropertyInfo _cachedUIButtonSelectedProp;
+        private static MethodInfo _cachedUIButtonOnDeselectMethod;
+        private static MethodInfo _cachedUIButtonUnhighlightMethod;
+        private static MethodInfo _cachedUIButtonOnSelectMethod;
+        private static MethodInfo _cachedUIButtonSetHighlightedMethod;
+        private static MethodInfo _cachedUIButtonPlayClickSoundMethod;
+        private static FieldInfo _cachedControllerMyUIListField;
+        private static FieldInfo _cachedControllerMyListVisualRootField;
+        private static FieldInfo _cachedUIListNavBackActionField;
+        private static PropertyInfo _cachedUIListNavBackActionProp;
+        private static MethodInfo _cachedUIListDoLayoutMethod;
+        private static MethodInfo _cachedUIListSetSelectionMethod;
+        private static MethodInfo _cachedUIListRefreshHighlightMethod;
+        private static FieldInfo _cachedUIListSelectedIndexField;
+        private static FieldInfo _cachedUIListCurrentIndexField;
+        private static PropertyInfo _cachedUIListSelectionIndexProp;
+
+        // Cached "VR Options" button label components (rebuilt only when _vrOptionsButton changes).
+        // TMP_Text covers both TextMeshPro (3D) and TextMeshProUGUI (UI); the pause-menu
+        // buttons use TextMeshProUGUI, so caching only TextMeshPro missed the real label.
+        private UIButton _labelCacheButton;
+        private TMP_Text _cachedVrOptionsLabel;
+        private Text[] _cachedVrOptionsTexts;
+        private TMP_Text[] _cachedVrOptionsTmps;
+
+        // Non-public instance fields are NOT returned by Type.GetField for derived types,
+        // so walk the base-type chain when resolving _buttonLabel on UIButton.
+        private static FieldInfo FindInstanceField(Type type, string name)
+        {
+            for (Type t = type; t != null; t = t.BaseType)
+            {
+                FieldInfo f = t.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+                if (f != null) return f;
+            }
+            return null;
+        }
+
+        private static void EnsureReflectionCache()
+        {
+            if (_reflectionCacheReady) return;
+            _reflectionCacheReady = true;
+            const BindingFlags inst = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            _cachedButtonLabelField = FindInstanceField(typeof(UIButton), "_buttonLabel");
+            _cachedSfxOnClickField = typeof(UIButton).GetField("SFXOnClick", inst);
+            _cachedUIButtonSelectedProp = typeof(UIButton).GetProperty("Selected", inst);
+            _cachedUIButtonOnDeselectMethod = typeof(UIButton).GetMethod("OnDeselect", inst);
+            _cachedUIButtonUnhighlightMethod = typeof(UIButton).GetMethod("Unhighlight", inst);
+            _cachedUIButtonOnSelectMethod = typeof(UIButton).GetMethod("OnSelect", inst);
+            _cachedUIButtonSetHighlightedMethod = typeof(UIButton).GetMethod("SetHighlighted", inst);
+            _cachedUIButtonPlayClickSoundMethod = typeof(UIButton).GetMethod("PlayClickSound", inst);
+            _cachedControllerMyUIListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
+            _cachedControllerMyListVisualRootField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myListVisualRoot", BindingFlags.Instance | BindingFlags.NonPublic);
+            _cachedUIListNavBackActionField = typeof(UIList).GetField("NavBackAction", inst);
+            _cachedUIListNavBackActionProp = typeof(UIList).GetProperty("NavBackAction", inst);
+            _cachedUIListDoLayoutMethod = typeof(UIList).GetMethod("DoLayout", inst);
+            _cachedUIListSetSelectionMethod = typeof(UIList).GetMethod("SetSelection", inst);
+            _cachedUIListRefreshHighlightMethod = typeof(UIList).GetMethod("RefreshHighlight", inst);
+            _cachedUIListSelectedIndexField = typeof(UIList).GetField("SelectedIndex", inst);
+            _cachedUIListCurrentIndexField = typeof(UIList).GetField("CurrentIndex", inst);
+            _cachedUIListSelectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", inst);
+            // UIButton click-delegate / UnityEvent fields, resolved once so
+            // InjectVRButton() does not re-scan the type on every injection.
+            string[] delegateFieldNames = new string[] { "onClick", "OnClick", "clickAction", "ClickAction", "_onClick", "_clickAction" };
+            var delegateFields = new System.Collections.Generic.List<FieldInfo>();
+            foreach (string fieldName in delegateFieldNames)
+            {
+                FieldInfo f = FindInstanceField(typeof(UIButton), fieldName);
+                if (f != null) delegateFields.Add(f);
+            }
+            _cachedUIButtonDelegateFields = delegateFields.ToArray();
+            var unityEventFields = new System.Collections.Generic.List<FieldInfo>();
+            foreach (FieldInfo f in typeof(UIButton).GetFields(inst))
+            {
+                if (typeof(UnityEngine.Events.UnityEvent).IsAssignableFrom(f.FieldType)) unityEventFields.Add(f);
+            }
+            _cachedUIButtonUnityEventFields = unityEventFields.ToArray();
+        }
+
+        private Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController GetCachedPauseMenuController()
+        {
+            if (_cachedPauseMenuController != null) return _cachedPauseMenuController;
+            _cachedPauseMenuController = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+            return _cachedPauseMenuController;
+        }
+
+        private UIList GetCachedUIList(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController controller)
+        {
+            if (_cachedUIList != null) return _cachedUIList;
+            if (controller == null) return null;
+            EnsureReflectionCache();
+            if (_cachedControllerMyUIListField == null) return null;
+            _cachedUIList = _cachedControllerMyUIListField.GetValue(controller) as UIList;
+            return _cachedUIList;
+        }
+
+        private GameObject GetCachedListVisualRoot(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController controller)
+        {
+            if (controller == null) return null;
+            EnsureReflectionCache();
+            if (_cachedControllerMyListVisualRootField == null) return null;
+            return _cachedControllerMyListVisualRootField.GetValue(controller) as GameObject;
+        }
+
+        private void EnsureVrOptionsLabelCache()
+        {
+            if (_labelCacheButton == _vrOptionsButton && _cachedVrOptionsTmps != null) return;
+            _labelCacheButton = _vrOptionsButton;
+            _cachedVrOptionsLabel = null;
+            _cachedVrOptionsTexts = null;
+            _cachedVrOptionsTmps = null;
+            if (_vrOptionsButton == null) return;
+            EnsureReflectionCache();
+            if (_cachedButtonLabelField != null)
+                _cachedVrOptionsLabel = _cachedButtonLabelField.GetValue(_vrOptionsButton) as TMP_Text;
+            _cachedVrOptionsTexts = _vrOptionsButton.GetComponentsInChildren<Text>(true);
+            _cachedVrOptionsTmps = _vrOptionsButton.GetComponentsInChildren<TMP_Text>(true);
+        }
+
+        private static void SetUIButtonSelected(UIButton btn, bool value)
+        {
+            EnsureReflectionCache();
+            if (_cachedUIButtonSelectedProp != null && _cachedUIButtonSelectedProp.CanWrite)
+                _cachedUIButtonSelectedProp.SetValue(btn, value, null);
+        }
+
+        private static void InvokeUIButtonMethod(UIButton btn, MethodInfo method, object[] args)
+        {
+            if (method != null && btn != null) method.Invoke(btn, args);
+        }
+
+        internal static void PlayCachedClickSound(UIButton button)
+        {
+            if (button == null) return;
+            EnsureReflectionCache();
+            InvokeUIButtonMethod(button, _cachedUIButtonPlayClickSoundMethod, null);
+        }
         
         // Cached PlayableDirector components for page flip animations
         private UnityEngine.Playables.PlayableDirector _flutterPagesForward;
@@ -295,12 +526,63 @@ namespace NSLTVR
             _instance = this;
         }
 
+        // Starts a coroutine and tracks its handle so teardown can stop it.
+        // The wrapper removes its own handle on completion: this manager is a
+        // DontDestroyOnLoad singleton and OnDisable does not clear the list,
+        // so without self-removal completed handles accumulated unboundedly
+        // across repeated pause/unpause cycles.
+        private Coroutine StartTrackedCoroutine(System.Collections.IEnumerator routine)
+        {
+            Coroutine[] holder = new Coroutine[1];
+            Coroutine handle = StartCoroutine(TrackedWrapper(routine, holder));
+            holder[0] = handle;
+            if (handle != null) _trackedCoroutines.Add(handle);
+            return handle;
+        }
+
+        private System.Collections.IEnumerator TrackedWrapper(System.Collections.IEnumerator routine, Coroutine[] holder)
+        {
+            yield return routine;
+            if (holder[0] != null) _trackedCoroutines.Remove(holder[0]);
+        }
+
+        // Stops every tracked coroutine and clears the handle list. Safe to call
+        // repeatedly and when no coroutines are active.
+        private void StopTrackedCoroutines()
+        {
+            for (int i = 0; i < _trackedCoroutines.Count; i++)
+            {
+                Coroutine handle = _trackedCoroutines[i];
+                if (handle != null) StopCoroutine(handle);
+            }
+            _trackedCoroutines.Clear();
+        }
+
         /// <summary>
         /// Clears all scene references to prevent stale state when the pause menu is destroyed.
         /// Called from OnDestroy() to ensure clean state for future pause menu sessions.
         /// </summary>
         internal void ClearSceneReferences()
         {
+            _isTearingDown = true;
+            // Teardown can bypass CloseVRPanel()/DecrementSuppressBackFrames(), so
+            // never leave _suppressBackFrames stranded > 0 when the pause
+            // controller stops updating (it would block PlayableDirector.Play
+            // and other back-action handling indefinitely).
+            _suppressBackFrames = 0;
+            // Never leave the timeline-flip guard stuck true if teardown stops
+            // ClearTimelineFlipFlagAfterDelay before it can clear the flag.
+            _isTimelineFlipping = false;
+            StopTrackedCoroutines();
+            // Teardown can bypass CloseVRPanel() (watcher OnDisable/OnDestroy,
+            // manager OnDestroy); persist any unsaved VR setting changes so
+            // they are not silently lost. Null-safe: Plugin.Instance and
+            // Plugin.Config may both be gone during shutdown.
+            if (_vrSettingsDirty)
+            {
+                _vrSettingsDirty = false;
+                Plugin.SaveConfig();
+            }
             _pauseMenuController = null;
             _vrOptionsButton = null;
             _savedNavBackActionGO = null;
@@ -308,6 +590,11 @@ namespace NSLTVR
             _flutterPagesBackward = null;
             _lastRegisteredEmitter = null;
             _cachedUIList = null;
+            _cachedPauseMenuController = null;
+            _labelCacheButton = null;
+            _cachedVrOptionsLabel = null;
+            _cachedVrOptionsTexts = null;
+            _cachedVrOptionsTmps = null;
             _collectedHeaders.Clear();
             _originalPauseMenuButtons.Clear();
             _vrSubmenuButtons.Clear();
@@ -323,7 +610,9 @@ namespace NSLTVR
 
             // CRITICAL FIX: Reset stale state from previous pause sessions to prevent
             // _panelOpen from blocking VR Options on re-entry after direct unpause (R3 / menu destroy)
+            _isTearingDown = false;
             _panelOpen = false;
+            _suppressBackFrames = 0;
             _vrSubmenuButtons.Clear();
             _originalPauseMenuButtons.Clear();
 
@@ -334,6 +623,7 @@ namespace NSLTVR
 
             // Cache InControl action fields for back-button handling
             _pauseMenuController = pauseMenuController;
+            _cachedPauseMenuController = pauseMenuController as Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController;
             _actionsField = controllerType.GetField("_actions", BindingFlags.Instance | BindingFlags.NonPublic);
             if (_actionsField != null)
             {
@@ -404,10 +694,10 @@ namespace NSLTVR
                 if (btn == null) continue;
 
                 // Check the button label text to identify Game Options
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
+                EnsureReflectionCache();
+                if (_cachedButtonLabelField != null)
                 {
-                    TextMeshPro label = buttonLabelField.GetValue(btn) as TextMeshPro;
+                    TMP_Text label = _cachedButtonLabelField.GetValue(btn) as TMP_Text;
                     if (label != null && label.text != null)
                     {
                         string labelText = label.text.Trim();
@@ -436,7 +726,7 @@ namespace NSLTVR
                     if (btn == null) continue;
                     
                     // Check all text components on the button
-                    TextMeshPro[] tmpComponents = btn.GetComponentsInChildren<TextMeshPro>(true);
+                    TMP_Text[] tmpComponents = btn.GetComponentsInChildren<TMP_Text>(true);
                     foreach (var tmp in tmpComponents)
                     {
                         if (tmp != null && tmp.text != null)
@@ -496,10 +786,10 @@ namespace NSLTVR
             // Cache the SFXOnClick field from the template button for Wwise click sound
             try
             {
-                FieldInfo sfxField = typeof(UIButton).GetField("SFXOnClick", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (sfxField != null)
+                EnsureReflectionCache();
+                if (_cachedSfxOnClickField != null)
                 {
-                    _clickSfxEvent = sfxField.GetValue(_vrOptionsButton) as string;
+                    _clickSfxEvent = _cachedSfxOnClickField.GetValue(_vrOptionsButton) as string;
                 }
                 else
                 {
@@ -533,23 +823,22 @@ namespace NSLTVR
             }
 
             // CRITICAL FIX: Clear any UIButton-specific click delegates/callbacks that might trigger pause menu actions
-            // Check for common delegate fields on UIButton (Action, UnityEvent, OnClick delegates)
-            var buttonType = typeof(UIButton);
-            string[] potentialDelegateFields = new string[] { "onClick", "OnClick", "clickAction", "ClickAction", "_onClick", "_clickAction" };
-            foreach (var fieldName in potentialDelegateFields)
+            // (Action, UnityEvent, OnClick delegates). Field handles are resolved
+            // once in EnsureReflectionCache() instead of re-scanning UIButton
+            // on every injection.
+            EnsureReflectionCache();
+            if (_cachedUIButtonDelegateFields != null)
             {
-                FieldInfo field = buttonType.GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (field != null)
+                foreach (FieldInfo field in _cachedUIButtonDelegateFields)
                 {
                     field.SetValue(_vrOptionsButton, null);
                 }
             }
 
-            // Also check for any UnityEvent fields that might be wired to pause menu actions
-            FieldInfo[] allFields = buttonType.GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            foreach (var field in allFields)
+            // Also clear any UnityEvent fields that might be wired to pause menu actions.
+            if (_cachedUIButtonUnityEventFields != null)
             {
-                if (typeof(UnityEngine.Events.UnityEvent).IsAssignableFrom(field.FieldType))
+                foreach (FieldInfo field in _cachedUIButtonUnityEventFields)
                 {
                     var unityEvent = field.GetValue(_vrOptionsButton) as UnityEngine.Events.UnityEvent;
                     if (unityEvent != null)
@@ -599,11 +888,11 @@ namespace NSLTVR
             }
 
             // Update the button label and guard it in Update()
-            FieldInfo buttonLabelField2 = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField2 != null)
+            EnsureReflectionCache();
+            if (_cachedButtonLabelField != null)
             {
-                TextMeshPro label = buttonLabelField2.GetValue(_vrOptionsButton) as TextMeshPro;
-                if (label != null)
+                TMP_Text label = _cachedButtonLabelField.GetValue(_vrOptionsButton) as TMP_Text;
+                if (label != null && label.text != "VR Options")
                 {
                     label.text = "VR Options";
                     label.ForceMeshUpdate();
@@ -620,7 +909,7 @@ namespace NSLTVR
                 }
             }
             
-            var vrOptionsTmpComponents = _vrOptionsButton.GetComponentsInChildren<TextMeshPro>(true);
+            var vrOptionsTmpComponents = _vrOptionsButton.GetComponentsInChildren<TMP_Text>(true);
             foreach (var tmp in vrOptionsTmpComponents)
             {
                 if (tmp != null && tmp.text.Contains("Game Option"))
@@ -681,7 +970,7 @@ namespace NSLTVR
         /// </summary>
         internal void OpenVRPanel()
         {
-            var pauseMenuController = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+            var pauseMenuController = GetCachedPauseMenuController();
             if (pauseMenuController == null)
             {
                 Plugin.Log.LogError("[NSLTVR] OpenVRPanel: UIPauseMenuController not found, aborting");
@@ -691,8 +980,7 @@ namespace NSLTVR
             // Task 3: Collect ALL TMP_Text headers matching "main menu" or "pause menu" (case-insensitive, trimmed)
             try
             {
-                var transformProp2 = pauseMenuController.GetType().GetProperty("transform");
-                var controllerTransform = transformProp2 != null ? transformProp2.GetValue(pauseMenuController, null) as Transform : null;
+                var controllerTransform = pauseMenuController.transform;
                 if (controllerTransform != null)
                 {
                     // CRITICAL FIX: Search under controllerTransform.root (matching diagnostic dump scope)
@@ -703,32 +991,46 @@ namespace NSLTVR
                     
                     // Search for ALL TMP_Text components in the entire hierarchy under root
                     var allTMP = root.GetComponentsInChildren<TMPro.TMP_Text>(true);
-                    
+
                     // Collect ALL headers matching "main menu" or "pause menu" (trimmed, case-insensitive)
                     foreach (var tmp in allTMP)
                     {
-                        if (tmp != null && tmp.text != null && tmp.text.Length > 0)
+                        if (tmp != null && tmp.text != null && tmp.text.Length > 0
+                            && IsComponentInPauseMenuHierarchy(tmp, pauseMenuController))
                         {
                             string trimmedText = tmp.text.Trim();
                             string lowerText = trimmedText.ToLowerInvariant();
-                            
+
                             // Match "main menu" or "pause menu" exactly (case-insensitive, trimmed)
                             if (lowerText == "main menu" || lowerText == "pause menu")
                             {
                                 HeaderInfo header = new HeaderInfo();
                                 header.tmpText = tmp;
                                 header.originalText = tmp.text;
-                                
-                                // Cache ALL I2.Loc components on this header's GameObject
-                                var components = tmp.gameObject.GetComponentsInChildren<Component>(true);
-                                foreach (var comp in components)
-                                {
-                                    if (comp != null && comp.GetType().FullName != null && comp.GetType().FullName.StartsWith("I2.Loc"))
-                                    {
-                                        header.iLocComponents.Add(comp);
-                                    }
-                                }
-                                
+
+                                // Cache I2.Loc components on this header's own GameObject only.
+                                CollectHeaderILocComponents(header, tmp);
+
+                                _collectedHeaders.Add(header);
+                            }
+                        }
+                    }
+
+                    // Legacy UnityEngine.UI.Text headers: tracked so RestorePauseMenuTitle()
+                    // can restore them (previously only mutated by RescanHeadersAfterFlip).
+                    var allLegacyText = root.GetComponentsInChildren<Text>(true);
+                    foreach (var txt in allLegacyText)
+                    {
+                        if (txt != null && txt.text != null && txt.text.Length > 0
+                            && IsComponentInPauseMenuHierarchy(txt, pauseMenuController))
+                        {
+                            string lowerText = txt.text.Trim().ToLowerInvariant();
+                            if (lowerText == "main menu" || lowerText == "pause menu")
+                            {
+                                HeaderInfo header = new HeaderInfo();
+                                header.uiText = txt;
+                                header.originalText = txt.text;
+                                CollectHeaderILocComponents(header, txt);
                                 _collectedHeaders.Add(header);
                             }
                         }
@@ -760,34 +1062,42 @@ namespace NSLTVR
             }
 
             // Save original title text and override ALL collected headers with "VR Options"
-            try
+            // Guarded: never mutate headers while tearing down, and only touch
+            // headers still inside the active pause menu hierarchy.
+            if (!_isTearingDown)
             {
-                // Override all collected headers
-                foreach (var header in _collectedHeaders)
+                try
                 {
-                    if (header.tmpText != null)
+                    // Override all collected headers
+                    foreach (var header in _collectedHeaders)
                     {
-                        header.tmpText.text = "VR Options";
-                        header.tmpText.ForceMeshUpdate();
-                    }
-                }
-                
-                // Disable ALL I2.Loc components on all collected headers to prevent localization overrides
-                foreach (var header in _collectedHeaders)
-                {
-                    foreach (var comp in header.iLocComponents)
-                    {
-                        var behaviour = comp as Behaviour;
-                        if (behaviour != null)
+                        if (header.tmpText != null && header.tmpText.text != "VR Options"
+                            && IsComponentInPauseMenuHierarchy(header.tmpText, pauseMenuController))
                         {
-                            behaviour.enabled = false;
+                            header.tmpText.text = "VR Options";
+                            header.tmpText.ForceMeshUpdate();
+                        }
+                        if (header.uiText != null && header.uiText.text != "VR Options"
+                            && IsComponentInPauseMenuHierarchy(header.uiText, pauseMenuController))
+                        {
+                            header.uiText.text = "VR Options";
+                        }
+                    }
+
+                    // Disable ALL I2.Loc components on all collected headers to prevent localization overrides
+                    foreach (var header in _collectedHeaders)
+                    {
+                        Component anchor = header.tmpText != null ? (Component)header.tmpText : (Component)header.uiText;
+                        if (anchor != null && IsComponentInPauseMenuHierarchy(anchor, pauseMenuController))
+                        {
+                            DisableHeaderILocComponents(header);
                         }
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error setting title: " + ex.Message);
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning("[NSLTVR] OpenVRPanel: Error setting title: " + ex.Message);
+                }
             }
 
             // Play the forward page flip animation when opening VR Options
@@ -801,7 +1111,7 @@ namespace NSLTVR
                     _flutterPagesForward.Play();
                     // CRITICAL FIX: Keep _isTimelineFlipping active for the duration of the Timeline animation
                     // by starting a coroutine that clears the flag after the Timeline completes.
-                    StartCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesForward));
+                    StartTrackedCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesForward));
                 }
                 else
                 {
@@ -816,32 +1126,29 @@ namespace NSLTVR
 
             // CRITICAL FIX: Schedule post-flip re-scan to collect headers that become visible after page flip animation
             // Search under controllerTransform.root AND UI/UIPawsMenu/Visual/Book (deduplicated)
-            StartCoroutine(RescanHeadersAfterFlip(pauseMenuController));
+            StartTrackedCoroutine(RescanHeadersAfterFlip(pauseMenuController));
 
-            // Find the UIList field
-            FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (uiListField == null)
+            EnsureReflectionCache();
+            if (_cachedControllerMyUIListField == null)
             {
                 Plugin.Log.LogError("[NSLTVR] OpenVRPanel: Could not find _myUIList field");
                 return;
             }
 
-            UIList uiList = uiListField.GetValue(pauseMenuController) as UIList;
+            UIList uiList = GetCachedUIList(pauseMenuController);
             if (uiList == null)
             {
                 Plugin.Log.LogError("[NSLTVR] OpenVRPanel: _myUIList is null");
                 return;
             }
 
-            // Find the list visual root
-            FieldInfo listVisualRootField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myListVisualRoot", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (listVisualRootField == null)
+            if (_cachedControllerMyListVisualRootField == null)
             {
                 Plugin.Log.LogError("[NSLTVR] OpenVRPanel: Could not find _myListVisualRoot field");
                 return;
             }
 
-            GameObject listVisualRoot = listVisualRootField.GetValue(pauseMenuController) as GameObject;
+            GameObject listVisualRoot = GetCachedListVisualRoot(pauseMenuController);
             if (listVisualRoot == null)
             {
                 Plugin.Log.LogError("[NSLTVR] OpenVRPanel: _myListVisualRoot is null");
@@ -859,10 +1166,10 @@ namespace NSLTVR
             // does not close the entire pause book while our VR sub-panel is open.
             try
             {
-                FieldInfo navBackActionField = typeof(UIList).GetField("NavBackAction", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (navBackActionField != null)
+                EnsureReflectionCache();
+                if (_cachedUIListNavBackActionField != null)
                 {
-                    _savedNavBackActionGO = navBackActionField.GetValue(uiList) as GameObject;
+                    _savedNavBackActionGO = _cachedUIListNavBackActionField.GetValue(uiList) as GameObject;
                     if (_savedNavBackActionGO != null)
                     {
                         _savedNavBackActionGO.SetActive(false);
@@ -888,24 +1195,19 @@ namespace NSLTVR
                     
                     // CRITICAL FIX: Deselect/unhighlight the button before deactivating it
                     // Try common UIButton deselect methods to clear any lingering highlight
-                    MethodInfo deselectMethod = typeof(UIButton).GetMethod("OnDeselect", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (deselectMethod != null)
+                    EnsureReflectionCache();
+                    if (_cachedUIButtonOnDeselectMethod != null)
                     {
-                        deselectMethod.Invoke(btn, null);
+                        InvokeUIButtonMethod(btn, _cachedUIButtonOnDeselectMethod, null);
                     }
-                    
+
                     // Also try setting Selected property to false if it exists
-                    PropertyInfo selectedProp = typeof(UIButton).GetProperty("Selected", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (selectedProp != null && selectedProp.CanWrite)
-                    {
-                        selectedProp.SetValue(btn, false, null);
-                    }
-                    
+                    SetUIButtonSelected(btn, false);
+
                     // Also try Unhighlight method
-                    MethodInfo unhighlightMethod = typeof(UIButton).GetMethod("Unhighlight", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (unhighlightMethod != null)
+                    if (_cachedUIButtonUnhighlightMethod != null)
                     {
-                        unhighlightMethod.Invoke(btn, null);
+                        InvokeUIButtonMethod(btn, _cachedUIButtonUnhighlightMethod, null);
                     }
                     
                     btn.gameObject.SetActive(false);
@@ -962,10 +1264,10 @@ namespace NSLTVR
                 ref _transitionOverlayButton, ref _transitionOverlayLabel, listObjects, listVisualRoot.transform);
 
             // Call DoLayout() to reposition all buttons
-            MethodInfo doLayoutMethod = typeof(UIList).GetMethod("DoLayout", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (doLayoutMethod != null)
+            EnsureReflectionCache();
+            if (_cachedUIListDoLayoutMethod != null)
             {
-                doLayoutMethod.Invoke(uiList, null);
+                _cachedUIListDoLayoutMethod.Invoke(uiList, null);
             }
 
             // Force layout rebuild
@@ -973,31 +1275,53 @@ namespace NSLTVR
             LayoutRebuilder.ForceRebuildLayoutImmediate(listVisualRoot.transform as RectTransform);
 
             _panelOpen = true;
+            _vrSettingsDirty = false;
 
             Type uiListType = uiList.GetType();
             // CRITICAL FIX: Reset UIList's internal selection index to 0 so World Scale is highlighted first
             // Try multiple possible field names for the selection index (including base types)
             string[] selectedIndexFieldNames = new string[] { "SelectedIndex", "CurrentIndex", "_selectedIndex", "_currentIndex", "m_SelectedIndex", "selectedIndex", "currentIndex" };
             bool indexReset = false;
-            
-            foreach (string fieldName in selectedIndexFieldNames)
+
+            // Fast path: cached handles for the common member names.
+            EnsureReflectionCache();
+            if (_cachedUIListSelectedIndexField != null)
             {
-                // Check fields on UIList and all base types
-                FieldInfo selectedIndexField = uiListType.GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (selectedIndexField != null && selectedIndexField.FieldType == typeof(int))
+                _cachedUIListSelectedIndexField.SetValue(uiList, 0);
+                indexReset = true;
+            }
+            else if (_cachedUIListCurrentIndexField != null)
+            {
+                _cachedUIListCurrentIndexField.SetValue(uiList, 0);
+                indexReset = true;
+            }
+            else if (_cachedUIListSelectionIndexProp != null && _cachedUIListSelectionIndexProp.CanWrite)
+            {
+                _cachedUIListSelectionIndexProp.SetValue(uiList, 0, null);
+                indexReset = true;
+            }
+            
+            if (!indexReset)
+            {
+                foreach (string fieldName in selectedIndexFieldNames)
                 {
-                    selectedIndexField.SetValue(uiList, 0);
-                    indexReset = true;
-                    break;
-                }
-                
-                // Check properties on UIList and all base types
-                PropertyInfo selectedIndexProp = uiListType.GetProperty(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (selectedIndexProp != null && selectedIndexProp.PropertyType == typeof(int) && selectedIndexProp.CanWrite)
-                {
-                    selectedIndexProp.SetValue(uiList, 0, null);
-                    indexReset = true;
-                    break;
+                    // Check fields on UIList and all base types
+                    FieldInfo selectedIndexField = uiListType.GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (selectedIndexField != null && selectedIndexField.FieldType == typeof(int))
+                    {
+                        selectedIndexField.SetValue(uiList, 0);
+                        indexReset = true;
+                        break;
+                    }
+
+                    // Check properties on UIList and all base types
+                    PropertyInfo selectedIndexProp = uiListType.GetProperty(fieldName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (selectedIndexProp != null && selectedIndexProp.PropertyType == typeof(int) && selectedIndexProp.CanWrite)
+                    {
+                        selectedIndexProp.SetValue(uiList, 0, null);
+                        indexReset = true;
+                        break;
+                    }
                 }
             }
             
@@ -1091,24 +1415,19 @@ namespace NSLTVR
                 EventSystem.current.SetSelectedGameObject(_worldScaleButton.gameObject);
                 
                 // Also call UIButton's select/highlight method if available
-                MethodInfo selectMethod = typeof(UIButton).GetMethod("OnSelect", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (selectMethod != null)
+                EnsureReflectionCache();
+                if (_cachedUIButtonOnSelectMethod != null)
                 {
-                    selectMethod.Invoke(_worldScaleButton, null);
+                    InvokeUIButtonMethod(_worldScaleButton, _cachedUIButtonOnSelectMethod, null);
                 }
-                
+
                 // Also try setting Selected property to true
-                PropertyInfo selectedProp = typeof(UIButton).GetProperty("Selected", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (selectedProp != null && selectedProp.CanWrite)
-                {
-                    selectedProp.SetValue(_worldScaleButton, true, null);
-                }
-                
+                SetUIButtonSelected(_worldScaleButton, true);
+
                 // Also try SetHighlighted method if it exists
-                MethodInfo setHighlightedMethod = typeof(UIButton).GetMethod("SetHighlighted", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (setHighlightedMethod != null)
+                if (_cachedUIButtonSetHighlightedMethod != null)
                 {
-                    setHighlightedMethod.Invoke(_worldScaleButton, new object[] { true });
+                    InvokeUIButtonMethod(_worldScaleButton, _cachedUIButtonSetHighlightedMethod, new object[] { true });
                 }
             }
         }
@@ -1117,9 +1436,11 @@ namespace NSLTVR
         /// Shared helper to check if a text component matches header patterns and disable I2.Loc components.
         /// Returns true if the component was processed as a header.
         /// </summary>
-        private bool ProcessHeaderComponent(Component textComponent, string text, string parentPath, HashSet<GameObject> seenHeaders)
+        private bool ProcessHeaderComponent(Component textComponent, string text, string parentPath, HashSet<GameObject> seenHeaders, Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController pauseMenuController)
         {
             if (textComponent == null || seenHeaders.Contains(textComponent.gameObject)) return false;
+            if (!_panelOpen || _isTearingDown) return false;
+            if (!IsComponentInPauseMenuHierarchy(textComponent, pauseMenuController)) return false;
 
             string lowerText = text != null ? text.Trim().ToLowerInvariant() : "";
 
@@ -1162,42 +1483,25 @@ namespace NSLTVR
         {
             // Wait 2 frames for the page flip animation to complete
             yield return null;
+            if (_isTearingDown || !_panelOpen) yield break;
             yield return null;
+            if (_isTearingDown || !_panelOpen) yield break;
 
-            // Build list of search roots: controllerTransform.root AND UI/UIPawsMenu/Visual/Book
+            // Only ever search inside the active pause menu hierarchy:
+            // pauseMenuController.transform.root and the
+            // UI/UIPawsMenu/Visual/Book subtree resolved from that root.
+            // No GameObject.Find fallback: a scene-wide lookup could return
+            // a Book belonging to a different (stale) pause menu instance.
+            if (pauseMenuController == null || pauseMenuController.transform == null
+                || pauseMenuController.transform.root == null) yield break;
+
             List<Transform> searchRoots = new List<Transform>();
-            
-            // Add controllerTransform.root
-            if (_vrOptionsButton != null && _vrOptionsButton.transform.root != null)
-            {
-                searchRoots.Add(_vrOptionsButton.transform.root);
-            }
+            searchRoots.Add(pauseMenuController.transform.root);
 
-            // Add UI/UIPawsMenu/Visual/Book (resolved from pauseMenuController.transform.root)
-            Transform bookTransform = null;
-            if (pauseMenuController != null && pauseMenuController.transform != null && pauseMenuController.transform.root != null)
-            {
-                bookTransform = pauseMenuController.transform.root.Find("UI/UIPawsMenu/Visual/Book");
-            }
-            
-            // Fallback to GameObject.Find if root search fails
-            if (bookTransform == null)
-            {
-                GameObject bookGO = GameObject.Find("UI/UIPawsMenu/Visual/Book");
-                if (bookGO != null)
-                {
-                    bookTransform = bookGO.transform;
-                }
-            }
-            
+            Transform bookTransform = pauseMenuController.transform.root.Find("UI/UIPawsMenu/Visual/Book");
             if (bookTransform != null)
             {
                 searchRoots.Add(bookTransform);
-            }
-
-            if (searchRoots.Count == 0)
-            {
-                yield break;
             }
 
             // Deduplicate headers by GameObject reference
@@ -1215,7 +1519,7 @@ namespace NSLTVR
                     string text = tmp.text != null ? tmp.text.Trim() : "";
                     string parentPath = GetParentPath(tmp.transform);
 
-                    if (ProcessHeaderComponent(tmp, text, parentPath, seenHeaders))
+                    if (ProcessHeaderComponent(tmp, text, parentPath, seenHeaders, pauseMenuController))
                     {
                         // Check if already in _collectedHeaders
                         bool alreadyCollected = false;
@@ -1233,24 +1537,10 @@ namespace NSLTVR
                             HeaderInfo newHeader = new HeaderInfo();
                             newHeader.tmpText = tmp;
                             newHeader.originalText = text;
-                            newHeader.iLocComponents = new List<Component>();
-                            
-                            // Disable I2.Loc components and collect them
-                            Component[] allComps = tmp.GetComponents<Component>();
-                            foreach (Component comp in allComps)
-                            {
-                                if (comp == null) continue;
-                                string compName = comp.GetType().FullName;
-                                if (compName != null && (compName.Contains("I2.Loc") || compName.Contains("Localization")))
-                                {
-                                    Behaviour behaviour = comp as Behaviour;
-                                    if (behaviour != null)
-                                    {
-                                        newHeader.iLocComponents.Add(comp);
-                                    }
-                                }
-                            }
-                            
+                            // ProcessHeaderComponent already disabled I2.Loc on this
+                            // GameObject; collect the same set for restore.
+                            CollectHeaderILocComponents(newHeader, tmp);
+
                             _collectedHeaders.Add(newHeader);
                             newHeadersFound++;
                         }
@@ -1273,8 +1563,29 @@ namespace NSLTVR
                     string text = txt.text != null ? txt.text.Trim() : "";
                     string parentPath = GetParentPath(txt.transform);
 
-                    if (ProcessHeaderComponent(txt, text, parentPath, seenHeaders))
+                    if (ProcessHeaderComponent(txt, text, parentPath, seenHeaders, pauseMenuController))
                     {
+                        // Track legacy Text headers so RestorePauseMenuTitle()
+                        // restores their original text and re-enables I2.Loc.
+                        bool alreadyCollected = false;
+                        foreach (var header in _collectedHeaders)
+                        {
+                            if (header.uiText == txt)
+                            {
+                                alreadyCollected = true;
+                                break;
+                            }
+                        }
+                        if (!alreadyCollected)
+                        {
+                            HeaderInfo newHeader = new HeaderInfo();
+                            newHeader.uiText = txt;
+                            newHeader.originalText = text;
+                            CollectHeaderILocComponents(newHeader, txt);
+                            _collectedHeaders.Add(newHeader);
+                            newHeadersFound++;
+                        }
+
                         // Re-assert "VR Options"
                         if (txt.text != "VR Options")
                         {
@@ -1285,9 +1596,82 @@ namespace NSLTVR
             }
         }
 
+        private static string GetGameObjectPath(GameObject go)
+        {
+            if (go == null) return "<null>";
+            string path = go.name;
+            Transform parent = go.transform.parent;
+            while (parent != null)
+            {
+                path = parent.name + "/" + path;
+                parent = parent.parent;
+            }
+            return path;
+        }
+
+        private static bool IsLocalizationOrBindingComponent(Component comp)
+        {
+            if (comp == null) return false;
+            Type t = comp.GetType();
+            string fullName = t.FullName;
+            if (fullName != null && fullName.StartsWith("I2.Loc", StringComparison.Ordinal)) return false;
+            if (t.IsSubclassOf(typeof(MonoBehaviour)))
+            {
+                string name = t.Name;
+                if (name.IndexOf("Localize", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("Localization", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("TextBinding", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("BindText", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("TextBinder", StringComparison.OrdinalIgnoreCase) >= 0
+                    || name.IndexOf("Localized", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+                foreach (PropertyInfo p in t.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (p.Name.IndexOf("Term", StringComparison.OrdinalIgnoreCase) >= 0
+                        || p.Name.IndexOf("LocalizationKey", StringComparison.OrdinalIgnoreCase) >= 0
+                        || p.Name.IndexOf("LocalizedText", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+                foreach (FieldInfo f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    if (f.Name.IndexOf("Term", StringComparison.OrdinalIgnoreCase) >= 0
+                        || f.Name.IndexOf("LocalizationKey", StringComparison.OrdinalIgnoreCase) >= 0
+                        || f.Name.IndexOf("LocalizedText", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void SetAllLabelTexts(UIButton btn, string labelText, ref TMP_Text labelFieldRef)
+        {
+            bool anyTmp = false;
+            foreach (TMP_Text tmp in btn.GetComponentsInChildren<TMP_Text>(true))
+            {
+                if (tmp == null) continue;
+                if (tmp.text != labelText)
+                {
+                    tmp.text = labelText;
+                    tmp.ForceMeshUpdate();
+                }
+                if (!anyTmp) { labelFieldRef = tmp; anyTmp = true; }
+            }
+            foreach (Text txt in btn.GetComponentsInChildren<Text>(true))
+            {
+                if (txt == null) continue;
+                if (txt.text != labelText) txt.text = labelText;
+            }
+        }
+
         /// <summary>
         /// Helper method to create a VR sub-menu button by cloning the VR Options button template.
-        /// This deduplicates the common button creation pattern used for all 7 VR settings buttons.
+        /// This deduplicates the common button creation pattern used for all 9 VR settings buttons.
         /// </summary>
         /// <param name="buttonName">The name to assign to the cloned button GameObject</param>
         /// <param name="onClickAction">The action to invoke when the button is clicked</param>
@@ -1298,13 +1682,16 @@ namespace NSLTVR
         /// <param name="listVisualRoot">The parent transform for the cloned button</param>
         /// <returns>The created UIButton instance</returns>
         private UIButton CreateVRSubmenuButton(string buttonName, Action onClickAction, string labelText,
-            ref UIButton buttonFieldRef, ref TextMeshPro labelFieldRef, List<GameObject> listObjects, Transform listVisualRoot)
+            ref UIButton buttonFieldRef, ref TMP_Text labelFieldRef, List<GameObject> listObjects, Transform listVisualRoot)
         {
             // Clone the VR Options button as template
             UIButton btn = Instantiate(_vrOptionsButton, listVisualRoot);
             btn.name = buttonName;
             btn.gameObject.SetActive(true);
-            
+
+            // One-shot diagnostic dump for the first sub-menu button only.
+            EnsureReflectionCache();
+
             // Clear I2.Loc components to prevent localization overrides
             var allComponents = btn.GetComponentsInChildren<Component>(true);
             foreach (var comp in allComponents)
@@ -1314,12 +1701,51 @@ namespace NSLTVR
                     Destroy(comp);
                 }
             }
+
+            // Disable any non-I2.Loc localization/text-binding MonoBehaviours on
+            // the clone so they cannot overwrite labelText after it is set.
+            foreach (Component comp in btn.GetComponentsInChildren<Component>(true))
+            {
+                if (comp == null) continue;
+                MonoBehaviour mb = comp as MonoBehaviour;
+                if (mb == null || !mb.enabled) continue;
+                if (IsLocalizationOrBindingComponent(comp))
+                {
+                    mb.enabled = false;
+                    Plugin.Log.LogInfo("[NSLTVR] CreateVRSubmenuButton '" + buttonName + "': disabled localization/binding component " + comp.GetType().FullName + " on '" + GetGameObjectPath(comp.gameObject) + "'");
+                }
+            }
             
-            // Remove existing VRButtonLabelKeeper components to prevent label overwriting
-            var labelKeepers = btn.GetComponents<VRButtonLabelKeeper>();
+            // Neutralize cloned VRButtonLabelKeeper(s) immediately. Destroy() is
+            // deferred to end-of-frame, so a still-enabled clone (TargetLabel
+            // "VR Options") would run LateUpdate() after the new keeper and
+            // clobber this button's distinct label. Disable every clone now,
+            // keep the first root keeper for reuse, and destroy the rest.
+            var labelKeepers = btn.GetComponentsInChildren<VRButtonLabelKeeper>(true);
+            // Prefer a keeper on the button root; otherwise reuse the first
+            // keeper found (a child keeper still enforces via its own
+            // GetComponentsInChildren, so it is safe to retarget).
+            VRButtonLabelKeeper reusedKeeper = null;
             foreach (var keeper in labelKeepers)
             {
-                Destroy(keeper);
+                if (keeper != null && keeper.gameObject == btn.gameObject)
+                {
+                    reusedKeeper = keeper;
+                    break;
+                }
+            }
+            if (reusedKeeper == null && labelKeepers.Length > 0)
+            {
+                reusedKeeper = labelKeepers[0];
+            }
+            foreach (var keeper in labelKeepers)
+            {
+                if (keeper == null) continue;
+                keeper.enabled = false;
+                if (keeper != reusedKeeper)
+                {
+                    Destroy(keeper);
+                }
             }
             
             // Set up onClick listener
@@ -1330,21 +1756,37 @@ namespace NSLTVR
                 unityBtn.onClick.AddListener(() => onClickAction());
             }
 
-            // Update label using reflection
-            FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField != null)
+            // Update label on ALL matching label components on the clone, not
+            // only the cached _buttonLabel field, so a second TMP_Text/Text
+            // (e.g. a highlight/selected label) cannot keep showing "VR Options".
+            EnsureReflectionCache();
+            if (_cachedButtonLabelField != null)
             {
-                labelFieldRef = buttonLabelField.GetValue(btn) as TextMeshPro;
-                if (labelFieldRef != null)
+                TMP_Text cachedLabel = _cachedButtonLabelField.GetValue(btn) as TMP_Text;
+                if (cachedLabel != null)
                 {
-                    labelFieldRef.text = labelText;
-                    labelFieldRef.ForceMeshUpdate();
+                    labelFieldRef = cachedLabel;
+                    if (cachedLabel.text != labelText)
+                    {
+                        cachedLabel.text = labelText;
+                        cachedLabel.ForceMeshUpdate();
+                    }
                 }
             }
+            SetAllLabelTexts(btn, labelText, ref labelFieldRef);
 
-            // Add VRButtonLabelKeeper with custom target label
-            VRButtonLabelKeeper newKeeper = btn.gameObject.AddComponent<VRButtonLabelKeeper>();
+            // Reuse the (now disabled) cloned keeper with its own distinct
+            // TargetLabel instead of adding a second keeper; only add one if
+            // the template had none. Re-enabling fires OnEnable -> EnforceLabel
+            // with the correct label, and no stale "VR Options" keeper remains.
+            VRButtonLabelKeeper newKeeper = reusedKeeper;
+            if (newKeeper == null)
+            {
+                newKeeper = btn.gameObject.AddComponent<VRButtonLabelKeeper>();
+            }
             newKeeper.TargetLabel = labelText;
+            newKeeper.enabled = true;
+            Plugin.Log.LogInfo("[NSLTVR] CreateVRSubmenuButton '" + buttonName + "': keeper TargetLabel='" + newKeeper.TargetLabel + "' (reused=" + (reusedKeeper != null) + ")");
 
             // Insert into UIList and track the button
             listObjects.Add(btn.gameObject);
@@ -1379,7 +1821,7 @@ namespace NSLTVR
                     _flutterPagesBackward.Play();
                     // CRITICAL FIX: Keep _isTimelineFlipping active for the duration of the Timeline animation
                     // by starting a coroutine that clears the flag after the Timeline completes.
-                    StartCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesBackward));
+                    StartTrackedCoroutine(ClearTimelineFlipFlagAfterDelay(_flutterPagesBackward));
                 }
                 else
                 {
@@ -1397,29 +1839,26 @@ namespace NSLTVR
                 // Cache the back button's SFXOnClick event for Wwise click sound when closing
                 if (_backSfxEvent == null)
                 {
-                    var pauseMenuControllerForBack = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+                    var pauseMenuControllerForBack = GetCachedPauseMenuController();
                     if (pauseMenuControllerForBack != null)
                     {
-                        FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
-                        if (uiListField != null)
+                        EnsureReflectionCache();
+                        UIList uiList = GetCachedUIList(pauseMenuControllerForBack);
+                        if (uiList != null)
                         {
-                            UIList uiList = uiListField.GetValue(pauseMenuControllerForBack) as UIList;
-                            if (uiList != null)
+                            // Try to find NavBackAction button and cache its SFXOnClick
+                            UIButton backButton = null;
+                            if (_cachedUIListNavBackActionProp != null)
                             {
-                                // Try to find NavBackAction button and cache its SFXOnClick
-                                PropertyInfo navBackProp = typeof(UIList).GetProperty("NavBackAction", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                                if (navBackProp != null)
-                                {
-                                    UIButton backButton = navBackProp.GetValue(uiList, null) as UIButton;
-                                    if (backButton != null)
-                                    {
-                                        FieldInfo sfxField = typeof(UIButton).GetField("SFXOnClick", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                                        if (sfxField != null)
-                                        {
-                                            _backSfxEvent = sfxField.GetValue(backButton) as string;
-                                        }
-                                    }
-                                }
+                                backButton = _cachedUIListNavBackActionProp.GetValue(uiList, null) as UIButton;
+                            }
+                            else if (_cachedUIListNavBackActionField != null)
+                            {
+                                backButton = _cachedUIListNavBackActionField.GetValue(uiList) as UIButton;
+                            }
+                            if (backButton != null && _cachedSfxOnClickField != null)
+                            {
+                                _backSfxEvent = _cachedSfxOnClickField.GetValue(backButton) as string;
                             }
                         }
                     }
@@ -1428,18 +1867,21 @@ namespace NSLTVR
                 // Play the back button click sound when closing VR Options sub-menu
                 PlayUISound(_backSfxEvent ?? _clickSfxEvent, null);
 
-                // Save config changes
-                Plugin.Instance.Config.Save();
+                // Save config changes only when a Cycle* actually changed a value
+                // during this panel session (avoids redundant disk writes on
+                // open-then-close-without-changes, incl. auto-close paths).
+                if (_vrSettingsDirty)
+                {
+                    _vrSettingsDirty = false;
+                    Plugin.SaveConfig();
+                }
 
-                var pauseMenuController = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+                var pauseMenuController = GetCachedPauseMenuController();
                 if (pauseMenuController != null)
                 {
-                    // Find the UIList field
-                    FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
-                    if (uiListField != null)
-                    {
-                        UIList uiList = uiListField.GetValue(pauseMenuController) as UIList;
-                        if (uiList != null)
+                    EnsureReflectionCache();
+                    UIList uiList = GetCachedUIList(pauseMenuController);
+                    if (uiList != null)
                         {
                             // CRITICAL FIX: Copy _vrSubmenuButtons to a temporary array and clear the list BEFORE
                             // destroying/deactivating those GameObjects. Never modify a List<> inside a foreach loop.
@@ -1470,10 +1912,10 @@ namespace NSLTVR
                             }
 
                             // Call DoLayout() to reposition all buttons
-                            MethodInfo doLayoutMethod = typeof(UIList).GetMethod("DoLayout", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                            if (doLayoutMethod != null)
+                            EnsureReflectionCache();
+                            if (_cachedUIListDoLayoutMethod != null)
                             {
-                                doLayoutMethod.Invoke(uiList, null);
+                                _cachedUIListDoLayoutMethod.Invoke(uiList, null);
                             }
 
                             // CRITICAL FIX: Reset UIList selection index to VR Options button and highlight it.
@@ -1500,20 +1942,18 @@ namespace NSLTVR
                                 // Use shared helper for consistent field/property access
                                 SetUIListSelectionIndexShared(uiList, vrOptionsIndex);
 
-                                MethodInfo setSelectionMethod = typeof(UIList).GetMethod("SetSelection", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                                if (setSelectionMethod != null)
+                                if (_cachedUIListSetSelectionMethod != null)
                                 {
-                                    ParameterInfo[] sp = setSelectionMethod.GetParameters();
+                                    ParameterInfo[] sp = _cachedUIListSetSelectionMethod.GetParameters();
                                     if (sp.Length == 1 && sp[0].ParameterType == typeof(int))
                                     {
-                                        setSelectionMethod.Invoke(uiList, new object[] { vrOptionsIndex });
+                                        _cachedUIListSetSelectionMethod.Invoke(uiList, new object[] { vrOptionsIndex });
                                     }
                                 }
 
-                                MethodInfo refreshHighlightMethod = typeof(UIList).GetMethod("RefreshHighlight", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                                if (refreshHighlightMethod != null)
+                                if (_cachedUIListRefreshHighlightMethod != null)
                                 {
-                                    refreshHighlightMethod.Invoke(uiList, null);
+                                    _cachedUIListRefreshHighlightMethod.Invoke(uiList, null);
                                 }
                             }
                             catch (Exception ex)
@@ -1526,19 +1966,14 @@ namespace NSLTVR
                             // This prevents the pause book from closing immediately when pressing B in VR Options.
 
                             // Force layout rebuild
-                            FieldInfo listVisualRootField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myListVisualRoot", BindingFlags.Instance | BindingFlags.NonPublic);
-                            if (listVisualRootField != null)
+                            GameObject listVisualRoot = GetCachedListVisualRoot(pauseMenuController);
+                            if (listVisualRoot != null)
                             {
-                                GameObject listVisualRoot = listVisualRootField.GetValue(pauseMenuController) as GameObject;
-                                if (listVisualRoot != null)
-                                {
-                                    Canvas.ForceUpdateCanvases();
-                                    LayoutRebuilder.ForceRebuildLayoutImmediate(listVisualRoot.transform as RectTransform);
-                                }
+                                Canvas.ForceUpdateCanvases();
+                                LayoutRebuilder.ForceRebuildLayoutImmediate(listVisualRoot.transform as RectTransform);
                             }
                         }
                     }
-                }
 
                 _panelOpen = false;
 
@@ -1552,18 +1987,14 @@ namespace NSLTVR
                     EventSystem.current.SetSelectedGameObject(_vrOptionsButton.gameObject);
                     
                     // Also call UIButton's select/highlight method if available
-                    MethodInfo selectMethod = typeof(UIButton).GetMethod("OnSelect", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (selectMethod != null)
+                    EnsureReflectionCache();
+                    if (_cachedUIButtonOnSelectMethod != null)
                     {
-                        selectMethod.Invoke(_vrOptionsButton, null);
+                        InvokeUIButtonMethod(_vrOptionsButton, _cachedUIButtonOnSelectMethod, null);
                     }
-                    
+
                     // Also try setting Selected property to true
-                    PropertyInfo selectedProp = typeof(UIButton).GetProperty("Selected", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (selectedProp != null && selectedProp.CanWrite)
-                    {
-                        selectedProp.SetValue(_vrOptionsButton, true, null);
-                    }
+                    SetUIButtonSelected(_vrOptionsButton, true);
                 }
             }
             catch (Exception ex)
@@ -1587,31 +2018,31 @@ namespace NSLTVR
         {
             try
             {
-                // Restore ALL collected headers (skip null tmpText entries)
+                // Restore ALL collected headers (skip entries whose text components are both null).
+                // Deliberately not guarded on !_panelOpen: the lifecycle watcher sets
+                // _panelOpen = false before calling this, and restore is teardown-safe cleanup.
                 for (int i = _collectedHeaders.Count - 1; i >= 0; i--)
                 {
                     var header = _collectedHeaders[i];
-                    if (header.tmpText == null)
+                    if (header.tmpText == null && header.uiText == null)
                     {
                         _collectedHeaders.RemoveAt(i);
                         continue;
                     }
-                    
-                    if (header.originalText != null)
+
+                    if (header.tmpText != null && header.originalText != null && header.tmpText.text != header.originalText)
                     {
                         header.tmpText.text = header.originalText;
                         header.tmpText.ForceMeshUpdate();
                     }
-                    
-                    // Re-enable ALL I2.Loc components on this header
-                    foreach (var comp in header.iLocComponents)
+
+                    if (header.uiText != null && header.originalText != null && header.uiText.text != header.originalText)
                     {
-                        var behaviour = comp as Behaviour;
-                        if (behaviour != null)
-                        {
-                            behaviour.enabled = true;
-                        }
+                        header.uiText.text = header.originalText;
                     }
+
+                    // Re-enable ALL I2.Loc components on this header
+                    ReEnableHeaderILocComponents(header);
                 }
                 
                 // Clear cached references
@@ -1637,7 +2068,7 @@ namespace NSLTVR
             // This prevents the pause book from closing immediately after pressing B in VR Options.
             if (!_panelOpen && _suppressBackFrames <= 0)
             {
-                bool bButtonHeld = VRControllers.Right.B;
+                bool bButtonHeld = VRControllers.Right.Connected && VRControllers.Right.B;
                 if (!bButtonHeld && _savedNavBackActionGO != null)
                 {
                     _savedNavBackActionGO.SetActive(true);
@@ -1646,67 +2077,79 @@ namespace NSLTVR
             }
         }
 
+        // Shared helpers for the 9 Cycle* methods: advance to the next preset
+        // (wrapping), refresh the button label, and mark the session dirty.
+        // Float presets use nearest-value matching (config may hold a value
+        // between presets); enum/string presets use exact (case-insensitive
+        // for strings) matching with a default index for unrecognized values.
+        private static int NextPresetIndexFloat(float[] presets, float current)
+        {
+            int closestIndex = 0;
+            float minDiff = float.MaxValue;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                float diff = Mathf.Abs(presets[i] - current);
+                if (diff < minDiff) { minDiff = diff; closestIndex = i; }
+            }
+            return (closestIndex + 1) % presets.Length;
+        }
+
+        private static int NextPresetIndexEnum<T>(T[] presets, T current, int defaultIndex) where T : struct
+        {
+            int closestIndex = defaultIndex;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                if (EqualityComparer<T>.Default.Equals(presets[i], current)) { closestIndex = i; break; }
+            }
+            return (closestIndex + 1) % presets.Length;
+        }
+
+        private static int NextPresetIndexString(string[] presets, string current, int defaultIndex)
+        {
+            int closestIndex = defaultIndex;
+            for (int i = 0; i < presets.Length; i++)
+            {
+                if (string.Equals(presets[i], current, StringComparison.OrdinalIgnoreCase)) { closestIndex = i; break; }
+            }
+            return (closestIndex + 1) % presets.Length;
+        }
+
+        // Single keeper-retrieval path for all label updates: retarget EVERY
+        // keeper in the button subtree (root or nested child), so a keeper
+        // attached to a child object is never missed. CreateVRSubmenuButton
+        // is the only attach path and already collapses clones to one keeper;
+        // this helper is the only update path.
+        private static void SetAllLabelKeepers(UIButton button, string newLabel)
+        {
+            if (button == null) return;
+            var keepers = button.GetComponentsInChildren<VRButtonLabelKeeper>(true);
+            for (int i = 0; i < keepers.Length; i++)
+                if (keepers[i] != null) keepers[i].TargetLabel = newLabel;
+        }
+
+        private void UpdateCycleLabel(UIButton button, string newLabel, ref TMP_Text labelFieldRef)
+        {
+            if (button == null) return;
+            SetAllLabelKeepers(button, newLabel);
+            SetAllLabelTexts(button, newLabel, ref labelFieldRef);
+        }
+
+        private void MarkVRSettingChanged(string settingName, object newValue)
+        {
+            _vrSettingsDirty = true;
+            OnVRSettingChanged(settingName, newValue);
+        }
+
         /// <summary>
         /// Cycles the World Scale value forward through presets and updates the label.
         /// </summary>
         internal void CycleWorldScale()
         {
-            // Find current preset index or default to nearest
-            float current = Plugin.WorldScale.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < worldScalePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(worldScalePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentWorldScalePresetIndex = (closestIndex + 1) % worldScalePresets.Length;
+            _currentWorldScalePresetIndex = NextPresetIndexFloat(worldScalePresets, Plugin.WorldScale.Value);
             float newValue = worldScalePresets[_currentWorldScalePresetIndex];
-            
             Plugin.WorldScale.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatWorldScaleLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_worldScaleButton != null)
-            {
-                var keeper = _worldScaleButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_worldScaleButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _worldScaleButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("World Scale"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("World Scale", newValue);
+            UpdateCycleLabel(_worldScaleButton, FormatWorldScaleLabel(newValue), ref _worldScaleLabel);
+            MarkVRSettingChanged("World Scale", newValue);
         }
 
         /// <summary>
@@ -1714,60 +2157,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleCameraMode()
         {
-            // Find current preset index or default to nearest
-            YawFollowMode current = Plugin.YawMode.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < cameraModePresets.Length; i++)
-            {
-                if (cameraModePresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentCameraModePresetIndex = (closestIndex + 1) % cameraModePresets.Length;
+            _currentCameraModePresetIndex = NextPresetIndexEnum(cameraModePresets, Plugin.YawMode.Value, 0);
             YawFollowMode newValue = cameraModePresets[_currentCameraModePresetIndex];
-            
             Plugin.YawMode.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatCameraModeLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_cameraModeButton != null)
-            {
-                var keeper = _cameraModeButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_cameraModeButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _cameraModeButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Camera Mode"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Camera Mode", newValue.ToString());
+            UpdateCycleLabel(_cameraModeButton, FormatCameraModeLabel(newValue), ref _cameraModeLabel);
+            MarkVRSettingChanged("Camera Mode", newValue.ToString());
         }
 
         /// <summary>
@@ -1775,62 +2169,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleSnapAngle()
         {
-            // Find current preset index or default to nearest
-            float current = Plugin.SnapAngle.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < snapAnglePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(snapAnglePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentSnapAnglePresetIndex = (closestIndex + 1) % snapAnglePresets.Length;
+            _currentSnapAnglePresetIndex = NextPresetIndexFloat(snapAnglePresets, Plugin.SnapAngle.Value);
             float newValue = snapAnglePresets[_currentSnapAnglePresetIndex];
-            
             Plugin.SnapAngle.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatSnapAngleLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_snapAngleButton != null)
-            {
-                var keeper = _snapAngleButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_snapAngleButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _snapAngleButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Snap Angle"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Snap Angle", newValue.ToString());
+            UpdateCycleLabel(_snapAngleButton, FormatSnapAngleLabel(newValue), ref _snapAngleLabel);
+            MarkVRSettingChanged("Snap Angle", newValue.ToString());
         }
 
         /// <summary>
@@ -1838,60 +2181,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleDesktopView()
         {
-            // Find current preset index or default to nearest
-            DesktopViewMode current = Plugin.DesktopView.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < desktopViewPresets.Length; i++)
-            {
-                if (desktopViewPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentDesktopViewPresetIndex = (closestIndex + 1) % desktopViewPresets.Length;
+            _currentDesktopViewPresetIndex = NextPresetIndexEnum(desktopViewPresets, Plugin.DesktopView.Value, 0);
             DesktopViewMode newValue = desktopViewPresets[_currentDesktopViewPresetIndex];
-            
             Plugin.DesktopView.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatDesktopViewLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_desktopViewButton != null)
-            {
-                var keeper = _desktopViewButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_desktopViewButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _desktopViewButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Desktop View"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Desktop View", newValue.ToString());
+            UpdateCycleLabel(_desktopViewButton, FormatDesktopViewLabel(newValue), ref _desktopViewLabel);
+            MarkVRSettingChanged("Desktop View", newValue.ToString());
         }
 
         /// <summary>
@@ -1899,62 +2193,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleRenderScale()
         {
-            // Find current preset index or default to nearest
-            float current = Plugin.EyeResolutionScale.Value;
-            int closestIndex = 0;
-            float minDiff = float.MaxValue;
-            for (int i = 0; i < renderScalePresets.Length; i++)
-            {
-                float diff = Mathf.Abs(renderScalePresets[i] - current);
-                if (diff < minDiff)
-                {
-                    minDiff = diff;
-                    closestIndex = i;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentRenderScalePresetIndex = (closestIndex + 1) % renderScalePresets.Length;
+            _currentRenderScalePresetIndex = NextPresetIndexFloat(renderScalePresets, Plugin.EyeResolutionScale.Value);
             float newValue = renderScalePresets[_currentRenderScalePresetIndex];
-            
             Plugin.EyeResolutionScale.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatRenderScaleLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_renderScaleButton != null)
-            {
-                var keeper = _renderScaleButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_renderScaleButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _renderScaleButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Render Scale"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Render Scale", newValue.ToString());
+            UpdateCycleLabel(_renderScaleButton, FormatRenderScaleLabel(newValue), ref _renderScaleLabel);
+            MarkVRSettingChanged("Render Scale", newValue.ToString());
         }
 
         /// <summary>
@@ -1962,60 +2205,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleAntiAliasing()
         {
-            // Find current preset index or default to nearest (case-insensitive match)
-            string current = Plugin.EyeAntiAliasing.Value;
-            int closestIndex = 2; // Default to FXAA3Console if unrecognized
-            for (int i = 0; i < antiAliasingPresets.Length; i++)
-            {
-                if (string.Equals(antiAliasingPresets[i], current, StringComparison.OrdinalIgnoreCase))
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentAntiAliasingPresetIndex = (closestIndex + 1) % antiAliasingPresets.Length;
+            _currentAntiAliasingPresetIndex = NextPresetIndexString(antiAliasingPresets, Plugin.EyeAntiAliasing.Value, 2);
             string newValue = antiAliasingPresets[_currentAntiAliasingPresetIndex];
-            
             Plugin.EyeAntiAliasing.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatAntiAliasingLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_antiAliasingButton != null)
-            {
-                var keeper = _antiAliasingButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_antiAliasingButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _antiAliasingButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Anti-Aliasing"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Anti-Aliasing", newValue);
+            UpdateCycleLabel(_antiAliasingButton, FormatAntiAliasingLabel(newValue), ref _antiAliasingLabel);
+            MarkVRSettingChanged("Anti-Aliasing", newValue);
         }
 
         /// <summary>
@@ -2023,60 +2217,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleTransitionOverlay()
         {
-            // Find current preset index or default to nearest
-            TransitionOverlayMode current = Plugin.TransitionOverlay.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < transitionOverlayPresets.Length; i++)
-            {
-                if (transitionOverlayPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentTransitionOverlayPresetIndex = (closestIndex + 1) % transitionOverlayPresets.Length;
+            _currentTransitionOverlayPresetIndex = NextPresetIndexEnum(transitionOverlayPresets, Plugin.TransitionOverlay.Value, 0);
             TransitionOverlayMode newValue = transitionOverlayPresets[_currentTransitionOverlayPresetIndex];
-            
             Plugin.TransitionOverlay.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatTransitionOverlayLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_transitionOverlayButton != null)
-            {
-                var keeper = _transitionOverlayButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_transitionOverlayButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _transitionOverlayButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Transition Overlay"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Transition Overlay", newValue.ToString());
+            UpdateCycleLabel(_transitionOverlayButton, FormatTransitionOverlayLabel(newValue), ref _transitionOverlayLabel);
+            MarkVRSettingChanged("Transition Overlay", newValue.ToString());
         }
 
         /// <summary>
@@ -2084,60 +2229,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleStatusHud()
         {
-            // Find current preset index or default to nearest
-            StatusHudMode current = Plugin.StatusHud.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < statusHudPresets.Length; i++)
-            {
-                if (statusHudPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentStatusHudPresetIndex = (closestIndex + 1) % statusHudPresets.Length;
+            _currentStatusHudPresetIndex = NextPresetIndexEnum(statusHudPresets, Plugin.StatusHud.Value, 0);
             StatusHudMode newValue = statusHudPresets[_currentStatusHudPresetIndex];
-            
             Plugin.StatusHud.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatStatusHudLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_statusHudButton != null)
-            {
-                var keeper = _statusHudButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_statusHudButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _statusHudButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Status HUD"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Status HUD", newValue.ToString());
+            UpdateCycleLabel(_statusHudButton, FormatStatusHudLabel(newValue), ref _statusHudLabel);
+            MarkVRSettingChanged("Status HUD", newValue.ToString());
         }
 
         /// <summary>
@@ -2180,7 +2276,7 @@ namespace NSLTVR
         /// </summary>
         private string FormatSnapAngleLabel(float angle)
         {
-            return string.Format("Snap Angle: {0}°", Mathf.RoundToInt(angle));
+            return string.Format("Snap Angle: {0}\u00B0", Mathf.RoundToInt(angle));
         }
 
         /// <summary>
@@ -2258,60 +2354,11 @@ namespace NSLTVR
         /// </summary>
         internal void CycleCameraIntro()
         {
-            // Find current preset index or default to nearest
-            CameraIntroMode current = Plugin.CameraIntro.Value;
-            int closestIndex = 0;
-            for (int i = 0; i < cameraIntroPresets.Length; i++)
-            {
-                if (cameraIntroPresets[i] == current)
-                {
-                    closestIndex = i;
-                    break;
-                }
-            }
-            
-            // Move to next preset (wrap around)
-            _currentCameraIntroPresetIndex = (closestIndex + 1) % cameraIntroPresets.Length;
+            _currentCameraIntroPresetIndex = NextPresetIndexEnum(cameraIntroPresets, Plugin.CameraIntro.Value, 0);
             CameraIntroMode newValue = cameraIntroPresets[_currentCameraIntroPresetIndex];
-            
             Plugin.CameraIntro.Value = newValue;
-            
-            // Update the label immediately - both VRButtonLabelKeeper and TextMeshPro
-            string newLabel = FormatCameraIntroLabel(newValue);
-            
-            // Update VRButtonLabelKeeper target
-            if (_cameraIntroButton != null)
-            {
-                var keeper = _cameraIntroButton.GetComponent<VRButtonLabelKeeper>();
-                if (keeper != null)
-                {
-                    keeper.TargetLabel = newLabel;
-                }
-                
-                // Also update the TextMeshPro component directly for immediate visual feedback
-                FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (buttonLabelField != null)
-                {
-                    TextMeshPro label = buttonLabelField.GetValue(_cameraIntroButton) as TextMeshPro;
-                    if (label != null)
-                    {
-                        label.text = newLabel;
-                        label.ForceMeshUpdate();
-                    }
-                }
-                
-                // Also check for any Text components in children
-                var textComponents = _cameraIntroButton.GetComponentsInChildren<Text>(true);
-                foreach (var txt in textComponents)
-                {
-                    if (txt != null && txt.text.Contains("Camera Intro"))
-                    {
-                        txt.text = newLabel;
-                    }
-                }
-            }
-            
-            OnVRSettingChanged("Camera Intro", newValue.ToString());
+            UpdateCycleLabel(_cameraIntroButton, FormatCameraIntroLabel(newValue), ref _cameraIntroLabel);
+            MarkVRSettingChanged("Camera Intro", newValue.ToString());
         }
 
         /// <summary>
@@ -2338,19 +2385,16 @@ namespace NSLTVR
         {
             if (_worldScaleLabel != null)
             {
-                _worldScaleLabel.text = FormatWorldScaleLabel(Plugin.WorldScale.Value);
-                _worldScaleLabel.ForceMeshUpdate();
-                
-                // Also update the VRButtonLabelKeeper's target label
-                if (_worldScaleButton != null)
+                string newText = FormatWorldScaleLabel(Plugin.WorldScale.Value);
+                if (_worldScaleLabel.text != newText)
                 {
-                    var keeper = _worldScaleButton.GetComponent<VRButtonLabelKeeper>();
-                    if (keeper != null)
-                    {
-                        keeper.TargetLabel = FormatWorldScaleLabel(Plugin.WorldScale.Value);
-                    }
+                    _worldScaleLabel.text = newText;
+                    _worldScaleLabel.ForceMeshUpdate();
                 }
             }
+            // Delegate keeper retargeting to the shared helper so a keeper on
+            // a nested child is updated too (root-only GetComponent missed it).
+            SetAllLabelKeepers(_worldScaleButton, FormatWorldScaleLabel(Plugin.WorldScale.Value));
         }
 
         /// <summary>
@@ -2361,8 +2405,12 @@ namespace NSLTVR
         {
             if (!_panelOpen) return;
 
+            // Guard against uninitialized/unconnected controller state: the
+            // static Hand structs are zero-initialized, so reads are safe but
+            // must not be treated as presses before Poll() has run.
+            bool rightConnected = VRControllers.Right.Connected;
             // Check for B button press (right controller) - close sub-menu
-            bool bPressed = VRControllers.Right.B;
+            bool bPressed = rightConnected && VRControllers.Right.B;
             
             if (bPressed && !_lastBPressed)
             {
@@ -2373,7 +2421,7 @@ namespace NSLTVR
             _lastBPressed = bPressed;
 
             // Check for A button press - cycle the selected VR sub-menu button
-            bool aPressed = VRControllers.Right.A;
+            bool aPressed = rightConnected && VRControllers.Right.A;
             if (aPressed && !_lastAPressed)
             {
                 // Determine which button is currently selected in UIList
@@ -2458,17 +2506,14 @@ namespace NSLTVR
         /// </summary>
         private int GetUIListSelectedIndex()
         {
-            // Use cached UIList first, fall back to FindObjectOfType if null
+            // Use cached UIList first, fall back to the cached controller lookup if null
             UIList uiList = _cachedUIList;
             if (uiList == null)
             {
-                var pauseMenuController = FindObjectOfType<Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController>();
+                var pauseMenuController = GetCachedPauseMenuController();
                 if (pauseMenuController == null) return -1;
 
-                FieldInfo uiListField = typeof(Playful.SuperLucky.UI.PauseScreen.UIPauseMenuController).GetField("_myUIList", BindingFlags.Instance | BindingFlags.NonPublic);
-                if (uiListField == null) return -1;
-
-                uiList = uiListField.GetValue(pauseMenuController) as UIList;
+                uiList = GetCachedUIList(pauseMenuController);
                 if (uiList == null) return -1;
             }
 
@@ -2483,27 +2528,26 @@ namespace NSLTVR
         {
             if (uiList == null) return;
 
+            EnsureReflectionCache();
+
             // Try SelectedIndex field first
-            FieldInfo selectedIndexField = typeof(UIList).GetField("SelectedIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (selectedIndexField != null && selectedIndexField.FieldType == typeof(int))
+            if (_cachedUIListSelectedIndexField != null && _cachedUIListSelectedIndexField.FieldType == typeof(int))
             {
-                selectedIndexField.SetValue(uiList, index);
+                _cachedUIListSelectedIndexField.SetValue(uiList, index);
                 return;
             }
 
             // Try CurrentIndex field
-            FieldInfo currentIndexField = typeof(UIList).GetField("CurrentIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (currentIndexField != null && currentIndexField.FieldType == typeof(int))
+            if (_cachedUIListCurrentIndexField != null && _cachedUIListCurrentIndexField.FieldType == typeof(int))
             {
-                currentIndexField.SetValue(uiList, index);
+                _cachedUIListCurrentIndexField.SetValue(uiList, index);
                 return;
             }
 
             // Try SelectionIndex property
-            PropertyInfo selectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (selectionIndexProp != null && selectionIndexProp.CanWrite)
+            if (_cachedUIListSelectionIndexProp != null && _cachedUIListSelectionIndexProp.CanWrite)
             {
-                selectionIndexProp.SetValue(uiList, index, null);
+                _cachedUIListSelectionIndexProp.SetValue(uiList, index, null);
                 return;
             }
         }
@@ -2515,27 +2559,26 @@ namespace NSLTVR
         {
             if (uiList == null) return -1;
 
+            EnsureReflectionCache();
+
             // Try SelectedIndex field first
-            FieldInfo selectedIndexField = typeof(UIList).GetField("SelectedIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (selectedIndexField != null)
+            if (_cachedUIListSelectedIndexField != null)
             {
-                object value = selectedIndexField.GetValue(uiList);
+                object value = _cachedUIListSelectedIndexField.GetValue(uiList);
                 if (value is int) return (int)value;
             }
 
             // Try CurrentIndex field
-            FieldInfo currentIndexField = typeof(UIList).GetField("CurrentIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (currentIndexField != null)
+            if (_cachedUIListCurrentIndexField != null)
             {
-                object value = currentIndexField.GetValue(uiList);
+                object value = _cachedUIListCurrentIndexField.GetValue(uiList);
                 if (value is int) return (int)value;
             }
 
             // Try SelectionIndex property
-            PropertyInfo selectionIndexProp = typeof(UIList).GetProperty("SelectionIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (selectionIndexProp != null && selectionIndexProp.CanRead)
+            if (_cachedUIListSelectionIndexProp != null && _cachedUIListSelectionIndexProp.CanRead)
             {
-                object value = selectionIndexProp.GetValue(uiList, null);
+                object value = _cachedUIListSelectionIndexProp.GetValue(uiList, null);
                 if (value is int) return (int)value;
             }
 
@@ -2547,13 +2590,7 @@ namespace NSLTVR
         /// </summary>
         private void PlayButtonClickSound(UIButton button)
         {
-            if (button == null) return;
-
-            MethodInfo playSoundMethod = typeof(UIButton).GetMethod("PlayClickSound", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (playSoundMethod != null)
-            {
-                playSoundMethod.Invoke(button, null);
-            }
+            PlayCachedClickSound(button);
         }
 
         /// <summary>
@@ -2571,35 +2608,47 @@ namespace NSLTVR
         {
             if (_vrOptionsButton == null) return;
 
-            // Check the main button label - unconditionally enforce "VR Options"
-            FieldInfo buttonLabelField = typeof(UIButton).GetField("_buttonLabel", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (buttonLabelField != null)
+            EnsureVrOptionsLabelCache();
+
+            // Index-based loops: arrays have no enumerator allocation, but
+            // foreach over arrays in Unity 2017.4 still boxes the enumerator
+            // in some IL paths; index loops are unconditionally allocation-free.
+            // Semantics unchanged: every cached component is checked every
+            // frame and only written (and ForceMeshUpdate'd) when text differs.
+            if (_cachedVrOptionsTexts != null)
             {
-                TextMeshPro label = buttonLabelField.GetValue(_vrOptionsButton) as TextMeshPro;
-                if (label != null && label.text != "VR Options")
+                for (int i = 0; i < _cachedVrOptionsTexts.Length; i++)
                 {
-                    label.text = "VR Options";
-                    label.ForceMeshUpdate();
+                    Text txt = _cachedVrOptionsTexts[i];
+                    if (txt != null && txt.text != "VR Options")
+                    {
+                        txt.text = "VR Options";
+                    }
                 }
             }
 
-            // Also check for any Text components that might have been reset - unconditionally enforce
-            var textComponents = _vrOptionsButton.GetComponentsInChildren<Text>(true);
-            foreach (var txt in textComponents)
+            if (_cachedVrOptionsTmps != null)
             {
-                if (txt != null && txt.text != "VR Options")
+                for (int i = 0; i < _cachedVrOptionsTmps.Length; i++)
                 {
-                    txt.text = "VR Options";
+                    TMP_Text tmp = _cachedVrOptionsTmps[i];
+                    if (tmp != null && tmp.text != "VR Options")
+                    {
+                        tmp.text = "VR Options";
+                        tmp.ForceMeshUpdate();
+                    }
                 }
             }
 
-            var tmpComponents = _vrOptionsButton.GetComponentsInChildren<TextMeshPro>(true);
-            foreach (var tmp in tmpComponents)
+            // _cachedVrOptionsLabel (the _buttonLabel field) is already a member
+            // of _cachedVrOptionsTmps (GetComponentsInChildren includes the
+            // button's own label child), so the previous separate check was a
+            // duplicate write + ForceMeshUpdate on the same component. Only
+            // enforce it separately when the array cache is unavailable.
+            if (_cachedVrOptionsTmps == null && _cachedVrOptionsLabel != null && _cachedVrOptionsLabel.text != "VR Options")
             {
-                if (tmp != null && tmp.text != "VR Options")
-                {
-                    tmp.text = "VR Options";
-                }
+                _cachedVrOptionsLabel.text = "VR Options";
+                _cachedVrOptionsLabel.ForceMeshUpdate();
             }
         }
 
@@ -2610,24 +2659,41 @@ namespace NSLTVR
         /// </summary>
         private void LateUpdate()
         {
-            if (!_panelOpen || _isClosingPanel) return;
+            if (!_panelOpen || _isClosingPanel || _isTearingDown || _collectedHeaders.Count == 0) return;
 
-            // Guard ALL collected headers (skip and remove null tmpText entries)
+            // Resolve the active pause menu controller once; only touch headers inside its hierarchy.
+            var pauseMenuController = GetCachedPauseMenuController();
+            if (pauseMenuController == null) return;
+
+            // Guard ALL collected headers (skip and remove entries whose text components are both null)
             for (int i = _collectedHeaders.Count - 1; i >= 0; i--)
             {
                 var header = _collectedHeaders[i];
-                if (header.tmpText == null)
+                if (header.tmpText == null && header.uiText == null)
                 {
                     _collectedHeaders.RemoveAt(i);
                     continue;
                 }
-                
+
+                // Never touch headers outside the active pause menu hierarchy.
+                bool inHierarchy = false;
+                if (header.tmpText != null && IsComponentInPauseMenuHierarchy(header.tmpText, pauseMenuController)) inHierarchy = true;
+                if (header.uiText != null && IsComponentInPauseMenuHierarchy(header.uiText, pauseMenuController)) inHierarchy = true;
+                if (!inHierarchy) continue;
+
                 // Re-assert "VR Options" if overwritten
-                if (header.tmpText.text != "VR Options")
+                if (header.tmpText != null && header.tmpText.text != "VR Options")
                 {
                     string oldText = header.tmpText.text;
                     header.tmpText.text = "VR Options";
                     header.tmpText.ForceMeshUpdate();
+                    Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
+                }
+
+                if (header.uiText != null && header.uiText.text != "VR Options")
+                {
+                    string oldText = header.uiText.text;
+                    header.uiText.text = "VR Options";
                     Plugin.Log.LogWarning("[NSLTVR] LateUpdate: Header '" + oldText + "' was overwritten to 'VR Options' - re-asserting");
                 }
 
@@ -2654,6 +2720,36 @@ namespace NSLTVR
         {
             public string TargetLabel = "VR Options";
 
+            private class LabelEntry
+            {
+                // Typed fast paths (no reflection per frame): TMP_Text covers
+                // TextMeshPro/TextMeshProUGUI, Text covers UnityEngine.UI.Text.
+                public TMP_Text Tmp;
+                public Text UiText;
+                // Fallback only: resolved once per Type in GetAccessor and stored
+                // directly here (no delegate/closure allocations per rebuild).
+                // EnforceLabel calls TextProp/ForceMeshMethod directly; the
+                // per-frame cost is one PropertyInfo.GetValue/SetValue, same
+                // as the previous delegate indirection minus the closure.
+                public Component Comp;
+                public PropertyInfo TextProp;
+                public MethodInfo ForceMeshMethod;
+            }
+
+            private class TextAccessor
+            {
+                public PropertyInfo TextProp;
+                public MethodInfo ForceMeshMethod;
+            }
+
+            private static Dictionary<Type, TextAccessor> _accessorCache;
+
+            private List<LabelEntry> _entries;
+            private HashSet<Component> _seen;
+            private int _cachedChildCount = -1;
+            private bool _entriesDirty;
+            private string _lastLoggedTargetLabel;
+
             private void OnEnable()
             {
                 EnforceLabel();
@@ -2664,56 +2760,145 @@ namespace NSLTVR
                 EnforceLabel();
             }
 
+            private static TextAccessor GetAccessor(Type type)
+            {
+                if (_accessorCache == null) _accessorCache = new Dictionary<Type, TextAccessor>();
+                TextAccessor accessor;
+                if (_accessorCache.TryGetValue(type, out accessor)) return accessor;
+                PropertyInfo textProp = type.GetProperty("text", BindingFlags.Instance | BindingFlags.Public);
+                if (textProp == null || !textProp.CanWrite || textProp.PropertyType != typeof(string))
+                {
+                    _accessorCache[type] = null;
+                    return null;
+                }
+                accessor = new TextAccessor();
+                accessor.TextProp = textProp;
+                accessor.ForceMeshMethod = type.GetMethod("ForceMeshUpdate", BindingFlags.Instance | BindingFlags.Public);
+                _accessorCache[type] = accessor;
+                return accessor;
+            }
+
+            private void RebuildEntries()
+            {
+                // Reuse the list and seen set across rebuilds: childCount changes
+                // are rare (clone/attach), so allocating a fresh List/HashSet on
+                // every rebuild was pure GC churn on weaker CPUs.
+                if (_entries == null) _entries = new List<LabelEntry>();
+                else _entries.Clear();
+                if (_seen == null) _seen = new HashSet<Component>();
+                else _seen.Clear();
+                HashSet<Component> seen = _seen;
+
+                // Typed fast paths: TMP_Text covers both TextMeshPro (3D) and
+                // TextMeshProUGUI (UI), which is what the pause-menu buttons
+                // actually use. No reflection on the per-frame path.
+                foreach (TMP_Text tmp in GetComponentsInChildren<TMP_Text>(true))
+                {
+                    if (tmp == null || !seen.Add(tmp)) continue;
+                    LabelEntry entry = new LabelEntry();
+                    entry.Tmp = tmp;
+                    _entries.Add(entry);
+                }
+
+                foreach (Text txt in GetComponentsInChildren<Text>(true))
+                {
+                    if (txt == null || !seen.Add(txt)) continue;
+                    LabelEntry entry = new LabelEntry();
+                    entry.UiText = txt;
+                    _entries.Add(entry);
+                }
+
+                // Fallback: any other component with a settable string "text"
+                // property. Reflection is resolved once per Type (static
+                // cache) and stored directly on the entry here, so
+                // EnforceLabel never touches reflection lookup.
+                foreach (Component comp in GetComponentsInChildren<Component>(true))
+                {
+                    if (comp == null || seen.Contains(comp)) continue;
+                    TextAccessor accessor = GetAccessor(comp.GetType());
+                    if (accessor == null) continue;
+                    seen.Add(comp);
+                    LabelEntry entry = new LabelEntry();
+                    entry.Comp = comp;
+                    entry.TextProp = accessor.TextProp;
+                    entry.ForceMeshMethod = accessor.ForceMeshMethod;
+                    _entries.Add(entry);
+                }
+                _cachedChildCount = transform.childCount;
+                _entriesDirty = false;
+            }
+
+            private void LogEnforcement(Component comp, string currentText)
+            {
+                if (_lastLoggedTargetLabel != TargetLabel)
+                {
+                    _lastLoggedTargetLabel = TargetLabel;
+                    Plugin.Log.LogInfo("[NSLTVR] VRButtonLabelKeeper on '" + gameObject.name
+                        + "' enforcing TargetLabel='" + TargetLabel + "' on "
+                        + comp.GetType().FullName + " (was '" + currentText + "')");
+                }
+            }
+
             private void EnforceLabel()
             {
-                // Find all components that have a "text" property (TMP_Text, Text, custom classes)
-                Component[] allComponents = GetComponentsInChildren<Component>(true);
-                foreach (Component comp in allComponents)
+                // Only ever enforce this button's own TargetLabel on its own
+                // child text components (see RebuildEntries). Never fall back
+                // to a shared/default label: a null/empty TargetLabel means
+                // this keeper was not configured, so do nothing rather than
+                // clobber a distinct sub-menu label with "VR Options".
+                if (string.IsNullOrEmpty(TargetLabel)) return;
+
+                if (_entries == null || _entriesDirty || transform.childCount != _cachedChildCount)
                 {
-                    if (comp == null) continue;
-
-                    // Use reflection to find any component with a settable "text" property
-                    PropertyInfo textProp = comp.GetType().GetProperty("text", BindingFlags.Instance | BindingFlags.Public);
-                    if (textProp != null && textProp.CanWrite)
-                    {
-                        object currentValue = textProp.GetValue(comp, null);
-                        string currentText = currentValue as string;
-
-                        // Only enforce on components that currently have non-null text
-                        // and aren't already set to our target label
-                        if (currentText != null && currentText != TargetLabel)
-                        {
-                            // Check if this looks like a button label (contains "Option" or similar)
-                            // to avoid accidentally changing unrelated text fields
-                            if (currentText.IndexOf("Option", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Game", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("World Scale", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Camera Mode", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Snap Angle", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Desktop View", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Render Scale", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Anti-Aliasing", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Transition Overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Status HUD", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Camera Intro", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                currentText.IndexOf("Back", StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                // Only assign if text is actually different to prevent mesh rebuilds/jitter
-                                if (textProp.GetValue(comp, null) as string != TargetLabel)
-                                {
-                                    textProp.SetValue(comp, TargetLabel, null);
-
-                                    // Force mesh update for TextMeshPro components
-                                    MethodInfo forceMeshUpdate = comp.GetType().GetMethod("ForceMeshUpdate", BindingFlags.Instance | BindingFlags.Public);
-                                    if (forceMeshUpdate != null)
-                                    {
-                                        forceMeshUpdate.Invoke(comp, null);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    RebuildEntries();
                 }
+// Index-based loop: avoids List<T> enumerator allocation per frame.
+for (int i = 0; i < _entries.Count; i++)
+{
+    LabelEntry entry = _entries[i];
+    // Typed fast paths first: direct .text access, no reflection.
+    if (entry.Tmp != null)
+    {
+        if (entry.Tmp.text != null && entry.Tmp.text != TargetLabel)
+        {
+            LogEnforcement(entry.Tmp, entry.Tmp.text);
+            entry.Tmp.text = TargetLabel;
+            entry.Tmp.ForceMeshUpdate();
+        }
+        continue;
+    }
+
+    if (entry.UiText != null)
+    {
+        if (entry.UiText.text != null && entry.UiText.text != TargetLabel)
+        {
+            LogEnforcement(entry.UiText, entry.UiText.text);
+            entry.UiText.text = TargetLabel;
+        }
+        continue;
+    }
+
+    // Fallback: cached PropertyInfo/MethodInfo only (no reflection
+    // lookup per frame, no delegate indirection).
+    if (entry.Comp == null || entry.TextProp == null)
+    {
+        _entriesDirty = true;
+        continue;
+    }
+    string currentText = entry.TextProp.GetValue(entry.Comp, null) as string;
+    // Unconditionally overwrite any non-null text that is not already
+    // the target label. The previous keyword allow-list (Option/Game/
+    // World Scale/...) let cloned "Game Options" text survive whenever
+    // it did not match a keyword, and let localized variants slip through.
+    // The text != TargetLabel check already skips ForceMeshUpdate when
+    // the label is unchanged, so this stays cheap per frame.
+    if (currentText != null && currentText != TargetLabel)
+    {
+        LogEnforcement(entry.Comp, currentText);
+        entry.TextProp.SetValue(entry.Comp, TargetLabel, null);
+        if (entry.ForceMeshMethod != null) entry.ForceMeshMethod.Invoke(entry.Comp, null);
+    }
+}
             }
         }
 
@@ -2737,14 +2922,29 @@ namespace NSLTVR
                 }
 
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
-                if (manager != null && manager._panelOpen)
+                if (manager != null)
                 {
-                    manager._panelOpen = false;
-                    manager._vrSubmenuButtons.Clear();
-                    // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
-                    
-                    // Restore pause menu title to original text
-                    manager.RestorePauseMenuTitle();
+                    // Reached only when !_isClosingPanel && !_isTimelineFlipping
+                    // (both early-return above). Never leave _suppressBackFrames
+                    // stranded > 0 when the pause controller stops updating, and
+                    // do not leave NavBackAction disabled if the menu closes
+                    // during suppress frames.
+                    manager._suppressBackFrames = 0;
+                    if (manager._savedNavBackActionGO != null)
+                    {
+                        manager._savedNavBackActionGO.SetActive(true);
+                        manager._savedNavBackActionGO = null;
+                    }
+
+                    if (manager._panelOpen)
+                    {
+                        manager._panelOpen = false;
+                        manager._vrSubmenuButtons.Clear();
+                        // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
+
+                        // Restore pause menu title to original text
+                        manager.RestorePauseMenuTitle();
+                    }
                 }
             }
 
@@ -2767,15 +2967,19 @@ namespace NSLTVR
                     manager._panelOpen = false;
                     manager._vrSubmenuButtons.Clear();
                     // CRITICAL FIX: Do NOT clear _originalPauseMenuButtons here - only clear in InjectVRButton()
-                    
+
                     // Restore pause menu title to original text
                     manager.RestorePauseMenuTitle();
-                    
-                    // Clear all scene references when panel is not closing and timeline is not flipping
-                    if (!_isClosingPanel && !_isTimelineFlipping)
-                    {
-                        manager.ClearSceneReferences();
-                    }
+                }
+
+                // Always clear scene references on destroy (regardless of _panelOpen):
+                // a destroyed watcher means the pause-menu GameObject is gone, so
+                // cached controller/button/list references are stale even when the
+                // panel was already closed. The _isClosingPanel/_isTimelineFlipping
+                // guards above still protect the active close/flip flows.
+                if (manager != null)
+                {
+                    manager.ClearSceneReferences();
                 }
             }
         }
@@ -2787,11 +2991,21 @@ namespace NSLTVR
         /// </summary>
         private System.Collections.IEnumerator ClearTimelineFlipFlagAfterDelay(UnityEngine.Playables.PlayableDirector director)
         {
-            // Wait for a reasonable duration for the page-flip animation to complete
-            // Typical Timeline animations are 0.5-1.5 seconds, so wait 2 seconds as a safety margin
-            yield return new WaitForSeconds(2.0f);
-            
-            // Clear the guard flag now that the Timeline should have completed
+            // Wait until the page-flip Timeline actually stops playing instead of a blind
+            // fixed delay. Use Time.unscaledTime for the safety timeout so the wait still
+            // progresses while paused (Time.timeScale == 0).
+            float deadline = Time.unscaledTime + 2.0f;
+            while (director != null && director.state == UnityEngine.Playables.PlayState.Playing && Time.unscaledTime < deadline)
+            {
+                if (_isTearingDown) yield break;
+                yield return null;
+            }
+
+            // If teardown stopped tracking us, do not clear the flag on a stale
+            // session; ClearSceneReferences() already reset the scene state.
+            if (_isTearingDown) yield break;
+
+            // Clear the guard flag now that the Timeline has completed (or timed out)
             _isTimelineFlipping = false;
         }
 
@@ -2813,6 +3027,7 @@ namespace NSLTVR
 
         private void OnDestroy()
         {
+            if (_instance == this) _instance = null;
             ClearSceneReferences();
         }
     }
@@ -2854,7 +3069,7 @@ namespace NSLTVR
                 VRPauseMenuManager manager = VRPauseMenuManager.Instance;
                 
                 // Block OnRootMenuButtonSelected during VR sub-menu / suppress frames (but allow R3 to exit)
-                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
                 {
                     return false;
                 }
@@ -2872,7 +3087,7 @@ namespace NSLTVR
                 bool isVRButton = (targetGO == manager._vrOptionsButton.gameObject);
                 if (!isVRButton && manager._panelOpen)
                 {
-                    // Check if this button is one of our VR sub-menu buttons (World Scale or Back)
+                    // Check if this button is one of our 9 VR sub-menu buttons
                     foreach (UIButton subBtn in manager._vrSubmenuButtons)
                     {
                         if (subBtn != null && targetGO == subBtn.gameObject)
@@ -2885,15 +3100,8 @@ namespace NSLTVR
 
                 if (isVRButton)
                 {
-                    // Play native click sound/feedback if available
-                    if (clickedButton != null)
-                    {
-                        MethodInfo playSoundMethod = typeof(UIButton).GetMethod("PlayClickSound", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                        if (playSoundMethod != null)
-                        {
-                            playSoundMethod.Invoke(clickedButton, null);
-                        }
-                    }
+                    // Play native click sound/feedback if available (cached lookup)
+                    VRPauseMenuManager.PlayCachedClickSound(clickedButton);
                     
                     // Only toggle panel if this is the main VR Options button (not sub-menu buttons)
                     // Sub-menu buttons have their own onClick handlers wired in OpenVRPanel()
@@ -2922,7 +3130,7 @@ namespace NSLTVR
     /// so we patch it directly to call ToggleVRPanel() instead.
     /// We use a prefix so we can return false and prevent the original method from running,
     /// which would otherwise trigger the native pause menu action.
-    /// CRITICAL: Also blocks sub-menu buttons (World Scale, Back) to prevent native actions.
+    /// CRITICAL: Also blocks the 9 VR sub-menu buttons to prevent native actions.
     /// </summary>
     [HarmonyPatch(typeof(UIButton), "OnClick")]
     internal static class Patch_UIButton_OnClick
@@ -3009,7 +3217,7 @@ namespace NSLTVR
                 }
                 
                 // Block all button clicks when panel is open or during suppress frames (but allow R3 to exit)
-                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+                if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
                 {
                     return false;
                 }
@@ -3080,14 +3288,24 @@ namespace NSLTVR
             // CRITICAL FIX: Decrement suppress back frames counter every frame
             manager.DecrementSuppressBackFrames();
 
+            // Authoritative close path while the pause controller's Update
+            // runs: Escape and B (via HandleVRSubmenuInput) close here.
+            // VRPanelInputHandler.Update is only a fallback for frames where
+            // this Prefix does not run (e.g. controller disabled); both call
+            // CloseVRPanel(), which early-returns when !_panelOpen, so a
+            // double close is harmless.
             // CRITICAL FIX: Check for Escape key FIRST before any early returns
             // This ensures Escape always works to close VR panel, even during suppress frames
             bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
-            
+            // Single read per frame: VRControllers.Right is a struct copy, so
+            // re-reading .StickClick in each guard below would re-copy it.
+            // Guard on Connected so a stale/unpolled Hand cannot fake R3.
+            bool r3Pressed = VRControllers.Right.Connected && VRControllers.Right.StickClick;
+
             // CRITICAL FIX: Block native close/resume when suppress frames are active and R3 is not pressed
             // This prevents the pause book from closing immediately after pressing B in VR Options
             // BUT allow Escape to proceed even during suppress frames
-            if (manager._suppressBackFrames > 0 && !VRControllers.Right.StickClick && !escapePressed)
+            if (manager._suppressBackFrames > 0 && !r3Pressed && !escapePressed)
             {
                 return false; // Block native Update() to prevent resume/close, except for Escape
             }
@@ -3095,26 +3313,26 @@ namespace NSLTVR
             // CRITICAL FIX: Guarantee HandleVRSubmenuInput() runs when _panelOpen is true (unless R3/StickClick is pressed)
             // If B closes the VR sub-menu, return false from Prefix for that frame to prevent native Update() from acting on the same press
             // BUT allow Escape to close the panel even during suppress frames
-            if ((manager._panelOpen || escapePressed) && !VRControllers.Right.StickClick)
+            if ((manager._panelOpen || escapePressed) && !r3Pressed)
             {
                 bool panelWasOpen = manager._panelOpen;
-                
+
                 // If Escape is pressed and panel is open, close it immediately
                 if (escapePressed && panelWasOpen)
                 {
                     manager.CloseVRPanel();
                     return false; // Block native Update() to prevent resume/close on the same Escape press
                 }
-                
+
                 manager.HandleVRSubmenuInput();
-                
+
                 // If B was pressed and panel is now closed, return false to prevent native Update() from acting on that same press
                 // This prevents the pause book from closing/resuming when B is pressed in VR Options sub-menu
                 if (panelWasOpen && !manager._panelOpen)
                 {
                     return false; // Block native Update() to prevent resume/close on the same B press
                 }
-                
+
                 return false; // Block native Update() to prevent resume/close while VR panel is open
             }
 
@@ -3185,7 +3403,17 @@ namespace NSLTVR
             try
             {
                 var activeDevice = InControl.InputManager.ActiveDevice;
-                
+
+                // Fast path: same device and every member already cached.
+                // Missing B/Cancel WasPressed members fall through so the
+                // slow path below retries caching them.
+                if (activeDevice != null && _cachedActiveDevice == activeDevice
+                    && _cachedActions != null && _cachedBProp != null && _cachedCancelProp != null
+                    && _cachedWasPressedMethod != null && _cachedCancelWasPressedMethod != null)
+                {
+                    return true;
+                }
+
                 // Check if device changed
                 Type currentDeviceType = (activeDevice != null) ? activeDevice.GetType() : null;
                 if (_cachedActiveDevice != activeDevice || _cachedActiveDeviceType != currentDeviceType)
@@ -3268,17 +3496,41 @@ namespace NSLTVR
 
         private void Update()
         {
+            // Fallback close path: Patch_UIPauseMenuController_Update.Prefix
+            // is authoritative when the pause controller's Update runs; this
+            // handler covers frames where it does not (and InControl
+            // B/Cancel). CloseVRPanel() is idempotent via !_panelOpen.
             // CRITICAL FIX: Check for Escape key FIRST, before any early returns
             // This ensures Escape always works to close VR panel, even during suppress frames
             bool escapePressed = Input.GetKeyDown(KeyCode.Escape);
-            
+            VRPauseMenuManager manager = Manager;
+            // Single read per frame: VRControllers.Right is a struct copy, so
+            // re-reading .StickClick in each guard below would re-copy it.
+            // Guard on Connected so a stale/unpolled Hand cannot fake R3.
+            bool r3Pressed = VRControllers.Right.Connected && VRControllers.Right.StickClick;
+
+            // Auto-close cleanup must run BEFORE the _panelOpen/_suppressBackFrames
+            // early return below: if the pause controller was destroyed while the
+            // panel was open (or during suppress frames), the early return would
+            // otherwise skip this check forever and leave _panelOpen stuck.
+            // CRITICAL FIX: Auto-close only if UIPauseMenuController is destroyed (null), NOT when disabled
+            // We now hide only the UIList, not the entire controller, so checking activeInHierarchy would cause false auto-close
+            if (_pauseMenuController == null)
+            {
+                if (manager != null && manager._panelOpen)
+                {
+                    manager.CloseVRPanel();
+                    return;
+                }
+            }
+
             // CRITICAL FIX: Block/intercept the specific native back/cancel/close/unpause caller (or InControl Cancel/Back consumption)
             // ONLY while _panelOpen || _suppressBackFrames > 0, while still allowing R3 (StickClick) to close the pause book
             // BUT allow Escape to proceed even during suppress frames
-            if (Manager != null && (Manager._panelOpen || Manager._suppressBackFrames > 0))
+            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0))
             {
                 // Only allow R3 (StickClick) or Escape to proceed - block all other input including B and Cancel
-                if (!VRControllers.Right.StickClick && !escapePressed)
+                if (!r3Pressed && !escapePressed)
                 {
                     return; // Block all input while panel is open or suppress frames are active, except R3 and Escape
                 }
@@ -3287,9 +3539,9 @@ namespace NSLTVR
             // Handle Escape key (keyboard fallback) - always process if pressed
             if (escapePressed)
             {
-                if (Manager != null && Manager._panelOpen)
+                if (manager != null && manager._panelOpen)
                 {
-                    Manager.CloseVRPanel();
+                    manager.CloseVRPanel();
                 }
                 return;
             }
@@ -3304,19 +3556,21 @@ namespace NSLTVR
                 }
                 else
                 {
-                    // Check B button action using cached members
-                    if (_cachedBProp != null && _cachedActions != null)
+                    // Check B button action using cached members. Test the
+                    // WasPressed method first so a missing method skips the
+                    // B property GetValue entirely.
+                    if (_cachedWasPressedMethod != null && _cachedBProp != null && _cachedActions != null)
                     {
                         object bAction = _cachedBProp.GetValue(_cachedActions, null);
-                        if (bAction != null && _cachedWasPressedMethod != null)
+                        if (bAction != null)
                         {
                             bool wasPressed = (bool)_cachedWasPressedMethod.Invoke(bAction, null);
                             if (wasPressed)
                             {
                                 // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
-                                if (Manager != null && Manager._panelOpen)
+                                if (manager != null && manager._panelOpen)
                                 {
-                                    Manager.CloseVRPanel();
+                                    manager.CloseVRPanel();
                                 }
                                 return;
                             }
@@ -3324,18 +3578,18 @@ namespace NSLTVR
                     }
 
                     // Check Cancel action as fallback using cached members
-                    if (_cachedCancelProp != null && _cachedActions != null)
+                    if (_cachedCancelWasPressedMethod != null && _cachedCancelProp != null && _cachedActions != null)
                     {
                         object cancelAction = _cachedCancelProp.GetValue(_cachedActions, null);
-                        if (cancelAction != null && _cachedCancelWasPressedMethod != null)
+                        if (cancelAction != null)
                         {
                             bool wasPressed = (bool)_cachedCancelWasPressedMethod.Invoke(cancelAction, null);
                             if (wasPressed)
                             {
                                 // CRITICAL FIX: Only close VR panel if it's open, otherwise let native handler process
-                                if (Manager != null && Manager._panelOpen)
+                                if (manager != null && manager._panelOpen)
                                 {
-                                    Manager.CloseVRPanel();
+                                    manager.CloseVRPanel();
                                 }
                                 return;
                             }
@@ -3349,15 +3603,8 @@ namespace NSLTVR
                 InvalidateCache();
             }
 
-            // CRITICAL FIX: Auto-close only if UIPauseMenuController is destroyed (null), NOT when disabled
-            // We now hide only the UIList, not the entire controller, so checking activeInHierarchy would cause false auto-close
-            if (_pauseMenuController == null)
-            {
-                if (Manager != null)
-                {
-                    Manager.CloseVRPanel();
-                }
-            }
+            // Null-controller auto-close is handled at the top of Update() so it
+            // is not skipped by the _panelOpen/_suppressBackFrames early return.
         }
 
         private void OnDestroy()
@@ -3401,20 +3648,44 @@ namespace NSLTVR
         private static bool Prefix(UnityEngine.Playables.PlayableDirector __instance)
         {
             VRPauseMenuManager manager = VRPauseMenuManager.Instance;
-            
-            // Block PlayableDirector.Play when panel is open, during suppress frames, and B button is not held
-            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+
+            // Block PlayableDirector.Play only while the VR panel is open (and
+            // the R3 StickClick bypass is not held). Do NOT block during
+            // _suppressBackFrames after the panel is already closed: those
+            // frames exist only to swallow the closing B press, and blocking
+            // here stranded the level-completion book animation.
+            if (manager != null && manager._panelOpen && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
             {
-                // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive)
-                string goName = __instance.gameObject.name.ToLowerInvariant();
-                bool isAllowed = goName.Contains("flutterpages") || goName.Contains("book") || goName.Contains("flip") || goName.Contains("page");
-                
+                // Allow-list: check if this director's GameObject name matches FlutterPages, book/flip/page (case-insensitive).
+                // Zero-allocation: IndexOf(OrdinalIgnoreCase) on the original name instead of
+                // ToLowerInvariant() + Contains(), which allocated a new string on every blocked Play().
+                string goName = __instance != null && __instance.gameObject != null ? __instance.gameObject.name : null;
+                bool isAllowed = goName != null &&
+                    (goName.IndexOf("flutterpages", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     goName.IndexOf("book", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     goName.IndexOf("flip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     goName.IndexOf("page", StringComparison.OrdinalIgnoreCase) >= 0);
+
                 if (!isAllowed)
                 {
+                    // Instrument the block so a still-stuck animation can be
+                    // identified by exact GameObject name/path in the log.
+                    string goPath = "<null>";
+                    if (__instance != null && __instance.gameObject != null)
+                    {
+                        goPath = __instance.gameObject.name;
+                        Transform parent = __instance.gameObject.transform.parent;
+                        while (parent != null)
+                        {
+                            goPath = parent.name + "/" + goPath;
+                            parent = parent.parent;
+                        }
+                    }
+                    // Plugin.Log.LogWarning("[VRPauseMenu] Blocking PlayableDirector.Play while VR panel open: '" + goName + "' path='" + goPath + "'");
                     return false; // Prevent original method from running
                 }
             }
-            
+
             return true; // Allow original method to run normally
         }
     }
@@ -3443,7 +3714,7 @@ namespace NSLTVR
             VRPauseMenuManager manager = VRPauseMenuManager.Instance;
             
             // Block OnClick when panel is open, during suppress frames, and right stick click is not held
-            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !VRControllers.Right.StickClick)
+            if (manager != null && (manager._panelOpen || manager._suppressBackFrames > 0) && !(VRControllers.Right.Connected && VRControllers.Right.StickClick))
             {
                 return false; // Prevent original method from running
             }

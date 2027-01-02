@@ -349,7 +349,11 @@ namespace NSLTVR
             Vector2 rightStickForGame = r.Stick;
             float rawY = rightStickForGame.y;
             if (OwnVR.IsGameCameraYInverted()) rawY = -rawY;
-            if (Mathf.Abs(rawY) > 0.08f)
+            // Only mutate OwnVR pitch state when OwnVR is actually rendering; in standalone
+            // VRController (Unity XR) mode nothing consumes it, so writing it would only
+            // leave stale state behind. The rightStickForGame.y = 0f mute below stays
+            // unconditional so FramingCamera never fights the pitch in either path.
+            if (OwnVR.IsActive && Mathf.Abs(rawY) > 0.08f)
             {
                 // Inverted vertical orbit pitch (deg/sec)
                 float pitchDelta = rawY * Time.unscaledDeltaTime * 75f;
@@ -361,7 +365,10 @@ namespace NSLTVR
             float zoomDelta = 0f;
             if (r.Grip) zoomDelta -= Time.unscaledDeltaTime * Plugin.ZoomSpeed.Value;  // Right grip = zoom in
             if (l.Grip) zoomDelta += Time.unscaledDeltaTime * Plugin.ZoomSpeed.Value;  // Left grip = zoom out
-            if (Mathf.Abs(zoomDelta) > 0.001f)
+            // Same OwnVR-only gate as the pitch write above: grip zoom is an OwnVR camera
+            // feature, and grips are deliberately not forwarded to the gamepad, so in
+            // standalone VRController mode there is nothing to do with zoomDelta.
+            if (OwnVR.IsActive && Mathf.Abs(zoomDelta) > 0.001f)
             {
                 OwnVR.CurrentZoomDistance = Mathf.Clamp(
                     OwnVR.CurrentZoomDistance + zoomDelta,
@@ -412,45 +419,67 @@ namespace NSLTVR
             UpdateWithValue(down, Mathf.Max(0f, -y), tick, dt);
         }
 
-        // Cached helper to detect if costume selection screen is active (no per-frame allocations)
-        // Uses TTL caching with Time.unscaledTime to avoid expensive FindObjectsOfType calls every frame.
-        private static bool _costumeSelectionActive;
-        private static float _costumeSelectionCheckTime = -1f;
+        // Cached costume-camera lookup: no FindObjectsOfType / allocation on the hot path.
+        // A found camera is cached by reference and re-validated cheaply every call
+        // (Unity's overloaded == treats destroyed objects as null, so a destroyed
+        // camera automatically falls through to a rescan). Negative results are
+        // TTL-throttled so a missing camera is not re-searched every frame.
+        // Only "UIScreenCostumeCamera" / "PaperDollCamera" (not "CostumeCamera",
+        // and never the always-present "CostumesUI" Canvas) count, and only when
+        // enabled && activeInHierarchy. Cache is invalidated on scene change.
+        private static Camera _cachedCostumeCam1;
+        private static Camera _cachedCostumeCam2;
+        private static int _costumeSceneBuildIndex = -1;
+        private static float _costumeNextScanTime = -1f;
         private const float CostumeSelectionCacheTTL = 0.25f;
+
+        private static bool IsCostumeCamActive(Camera cam)
+        {
+            return cam != null && cam.enabled && cam.gameObject != null && cam.gameObject.activeInHierarchy;
+        }
+
+        private static Camera FindCostumeCamera(string name)
+        {
+            GameObject go = GameObject.Find(name);
+            return go != null ? go.GetComponent<Camera>() : null;
+        }
 
         private static bool IsCostumeSelectionActive()
         {
-            // Return cached value if still within TTL
-            if (Time.unscaledTime - _costumeSelectionCheckTime < CostumeSelectionCacheTTL)
-                return _costumeSelectionActive;
-
-            _costumeSelectionCheckTime = Time.unscaledTime;
-            _costumeSelectionActive = false;
-
             try
             {
-                // Check for UIScreenCostumeCamera or PaperDollCamera in the scene
-                // (CostumeCamera is not used in this game per log analysis)
-                var cameras = UnityEngine.Object.FindObjectsOfType<Camera>();
-                foreach (var cam in cameras)
+                int scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex;
+                if (scene != _costumeSceneBuildIndex)
                 {
-                    if (cam != null && cam.gameObject != null && cam.enabled && cam.gameObject.activeInHierarchy)
-                    {
-                        string name = cam.gameObject.name;
-                        if (name == "UIScreenCostumeCamera" || name == "PaperDollCamera")
-                        {
-                            _costumeSelectionActive = true;
-                            break;
-                        }
-                    }
+                    _costumeSceneBuildIndex = scene;
+                    _cachedCostumeCam1 = null;
+                    _cachedCostumeCam2 = null;
+                    _costumeNextScanTime = -1f;
                 }
+                if (_cachedCostumeCam1 != null || _cachedCostumeCam2 != null)
+                    return IsCostumeCamActive(_cachedCostumeCam1) || IsCostumeCamActive(_cachedCostumeCam2);
+                if (Time.unscaledTime < _costumeNextScanTime) return false;
+                _costumeNextScanTime = Time.unscaledTime + CostumeSelectionCacheTTL;
+                _cachedCostumeCam1 = FindCostumeCamera("UIScreenCostumeCamera");
+                _cachedCostumeCam2 = FindCostumeCamera("PaperDollCamera");
+                return IsCostumeCamActive(_cachedCostumeCam1) || IsCostumeCamActive(_cachedCostumeCam2);
             }
             catch
             {
-                // Silently fail if detection doesn't work
+                return false;
             }
+        }
 
-            return _costumeSelectionActive;
+        // Drops the static costume-camera cache so a disposed device does not
+        // retain a Camera from a previous scene. Scene-change invalidation in
+        // IsCostumeSelectionActive() remains the normal path; this is only
+        // for teardown. Safe to call when no scan has run yet.
+        internal static void ClearCostumeCache()
+        {
+            _cachedCostumeCam1 = null;
+            _cachedCostumeCam2 = null;
+            _costumeSceneBuildIndex = -1;
+            _costumeNextScanTime = -1f;
         }
 
         protected override void Vibrate(float leftMotor, float rightMotor)
@@ -470,6 +499,7 @@ namespace NSLTVR
         private Material _mat;
 
         private int _dashState = -1, _focusState = -1;
+        private float _nextSteamVRStateCheck = -1f;
 
         // Logs SteamVR dashboard / input-focus changes and long frame stalls, to diagnose "stuck behind the dashboard".
         private void LogSteamVRState()
@@ -480,6 +510,8 @@ namespace NSLTVR
                 Plugin.Log.LogInfo(string.Format("Frame stall: {0:0.0}s (scene '{1}'). SteamVR may show its dashboard/last frame during this.",
                     dt, UnityEngine.SceneManagement.SceneManager.GetActiveScene().name));
             }
+            if (Time.unscaledTime < _nextSteamVRStateCheck) return;
+            _nextSteamVRStateCheck = Time.unscaledTime + 0.25f;
             try
             {
                 CVRSystem sys = OpenVR.System;
@@ -550,26 +582,38 @@ namespace NSLTVR
             }
             Texture2D ext = null;
             RenderTexture rt = null;
+            Texture2D tex = null;
+            RenderTexture prev = null;
+            bool activeSet = false;
             try
             {
                 int w = Math.Max(16, XRSettings.eyeTextureWidth), h = Math.Max(16, XRSettings.eyeTextureHeight);
                 ext = Texture2D.CreateExternalTexture(w, h, TextureFormat.RGBA32, false, false, srv);
                 rt = RenderTexture.GetTemporary(1024, 1024, 0, RenderTextureFormat.ARGB32);
                 Graphics.Blit(ext, rt);
-                var prev = RenderTexture.active;
+                prev = RenderTexture.active;
                 RenderTexture.active = rt;
-                var tex = new Texture2D(1024, 1024, TextureFormat.ARGB32, false);
+                activeSet = true;
+                tex = new Texture2D(1024, 1024, TextureFormat.ARGB32, false);
                 tex.ReadPixels(new Rect(0, 0, 1024, 1024), 0, 0);
                 var px = tex.GetPixels32();
                 for (int i = 0; i < px.Length; i++) px[i].a = 255;
                 tex.SetPixels32(px);
                 tex.Apply();
-                RenderTexture.active = prev;
-                System.IO.File.WriteAllBytes(path, ImageConversion.EncodeToPNG(tex));
+                // Encode before destroying: EncodeToPNG reads the texture synchronously, so the
+                // native 1024x1024 texture can be freed immediately afterwards instead of being
+                // left alive until Unity's end-of-frame deferred Destroy. Do not cache/reuse it:
+                // captures are infrequent (F12 / 10s auto), and a retained texture would pin
+                // ~4MB for the process lifetime and risk stale pixels on a failed ReadPixels.
+                byte[] png = ImageConversion.EncodeToPNG(tex);
                 UnityEngine.Object.Destroy(tex);
+                tex = null;
+                System.IO.File.WriteAllBytes(path, png);
             }
             finally
             {
+                if (activeSet) RenderTexture.active = prev;
+                if (tex != null) UnityEngine.Object.Destroy(tex);
                 if (rt != null) RenderTexture.ReleaseTemporary(rt);
                 if (ext != null) UnityEngine.Object.Destroy(ext);
                 comp.ReleaseMirrorTextureD3D11(srv);
@@ -608,10 +652,50 @@ namespace NSLTVR
         private GameObject _leftGo, _rightGo;
         private Material _matLeft;
 
+        public void Dispose()
+        {
+            // Detach the virtual gamepad before dropping the reference: a
+            // still-attached device keeps polling VRControllers.Poll() and
+            // holding this manager's device alive after teardown. Guarded
+            // because InputManager may already be torn down / never set up
+            // (IsSetup false) and DetachDevice must not run on a null device.
+            if (_device != null)
+            {
+                try
+                {
+                    if (InputManager.IsSetup && InputManager.Devices.Contains(_device))
+                        InputManager.DetachDevice(_device);
+                }
+                catch (Exception) { }
+                _device = null;
+            }
+            _loggedAttach = false;
+            _bothClicksWereDown = false;
+            _dashState = -1;
+            _focusState = -1;
+            _nextSteamVRStateCheck = -1f;
+            _nextHeadsetShot = 20f;
+            _headsetShotIndex = 0;
+            try { VRControllers.SetRumble(0f, 0f); } catch (Exception) { }
+            VRControllerDevice.ClearCostumeCache();
+            if (_leftGo != null) { UnityEngine.Object.Destroy(_leftGo); _leftGo = null; }
+            if (_rightGo != null) { UnityEngine.Object.Destroy(_rightGo); _rightGo = null; }
+            if (_box != null) { UnityEngine.Object.Destroy(_box); _box = null; }
+            if (_matLeft != null) { UnityEngine.Object.Destroy(_matLeft); _matLeft = null; }
+            if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
+        }
+
         // Controller shapes are ordinary scene objects under the rig (see VRController for why), drawn on top.
         public void CreateControllerObjects(Transform rig, Shader shader)
         {
             if (shader == null) return;
+            // Re-entry (e.g. re-init without Dispose) must not leak the
+            // previous box/materials or orphan the previous hand objects.
+            if (_leftGo != null) { UnityEngine.Object.Destroy(_leftGo); _leftGo = null; }
+            if (_rightGo != null) { UnityEngine.Object.Destroy(_rightGo); _rightGo = null; }
+            if (_box != null) { UnityEngine.Object.Destroy(_box); _box = null; }
+            if (_matLeft != null) { UnityEngine.Object.Destroy(_matLeft); _matLeft = null; }
+            if (_mat != null) { UnityEngine.Object.Destroy(_mat); _mat = null; }
             _box = BuildBox();
             _matLeft = VRController.OverlayMaterial(shader, Texture2D.whiteTexture, 4002);
             _mat = VRController.OverlayMaterial(shader, Texture2D.whiteTexture, 4002);

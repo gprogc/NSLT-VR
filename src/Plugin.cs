@@ -70,6 +70,7 @@ namespace NSLTVR
         internal static ConfigEntry<float> HubNameSeconds;
         internal static ConfigEntry<bool> RecordUi;
         internal static ConfigEntry<TransitionOverlayMode> TransitionOverlay;
+        internal static ConfigEntry<bool> SuppressBlackRectanglesInOpaque;
         internal static ConfigEntry<StatusHudMode> StatusHud;
         // Keys
         internal static ConfigEntry<KeyCode> KeyRecenter;
@@ -133,6 +134,7 @@ namespace NSLTVR
             RecordUi = Config.Bind("Debug", "RecordUi", false, "Troubleshooting: log each new camera/menu and save pictures of the VR panel and desktop window to BepInEx\\nsltvr_uirec.");
             HeadLockedFade = Config.Bind("UI", "HeadLockedFade", true, "Fade the VR view to black during the game's screen fades / level transitions.");
             TransitionOverlay = Config.Bind("UI", "TransitionOverlay", TransitionOverlayMode.None, "Transition loading screen overlay mode in VR: None, Transparent, or Opaque.");
+            SuppressBlackRectanglesInOpaque = Config.Bind("UI", "SuppressBlackRectanglesInOpaque", false, "When TransitionOverlay is Opaque, hide large near-black backdrop Images (screen/backdrop/overlay/black) instead of restoring them. Off by default: Opaque restores all graphics to their baseline.");
             StatusHud = Config.Bind("UI", "StatusHud", StatusHudMode.Enabled, "Show or hide the in-game status/hearts HUD overlay in VR.");
 
             KeyRecenter = Config.Bind("Keys", "Recenter", KeyCode.F8, "Recenter the headset. (Gamepad: hold Back/View and press Left Bumper.)");
@@ -236,7 +238,7 @@ namespace NSLTVR
             {
                 // Before a scene's cameras ever render, make them all non-stereo. If a camera renders even once as a
                 // stereo camera, Unity permanently overwrites its field of view with the headset's (broke the pause book).
-                UnityEngine.SceneManagement.SceneManager.sceneLoaded += (scene, mode) => DemoteAllGameCameras();
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoadedDemoteCameras;
                 DemoteAllGameCameras();
             }
 
@@ -244,6 +246,14 @@ namespace NSLTVR
             DontDestroyOnLoad(go);
             go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<VRController>();
+        }
+
+        private void OnDestroy()
+        {
+            // Unsubscribe the static sceneLoaded handler added in Awake (only when
+            // !ExperimentalNativeVRCamera). Unsubscribing when never subscribed is a
+            // no-op, so this is safe for every startup path (flat / OwnVR / Baseline).
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoadedDemoteCameras;
         }
 
         // The installer lists the game in Steam's VR section (installer\SteamVRTag.cs, also compiled into this plugin).
@@ -270,6 +280,14 @@ namespace NSLTVR
             t.Start();
         }
 
+        // Named handler (not an anonymous lambda) so the subscription can be
+        // unsubscribed cleanly via SceneManager.sceneLoaded -= OnSceneLoadedDemoteCameras
+        // if the mod ever needs to detach it.
+        private static void OnSceneLoadedDemoteCameras(UnityEngine.SceneManagement.Scene scene, UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            DemoteAllGameCameras();
+        }
+
         internal static void DemoteAllGameCameras()
         {
             foreach (var c in Resources.FindObjectsOfTypeAll<Camera>())
@@ -279,6 +297,15 @@ namespace NSLTVR
             }
         }
 
+        // Null-safe config persistence: Instance/Config may be gone during shutdown.
+        internal static void SaveConfig()
+        {
+            Plugin instance = Instance;
+            if (instance != null && instance.Config != null) instance.Config.Save();
+        }
+
+        // Note: BaselineStage == 4 (OwnVR) intentionally leaves XRSettings off, so
+        // XR-gated graphics patches (which check XRSettings.enabled) won't run in that mode.
         internal static bool VRActive
         {
             get { return EnableVR.Value && XRSettings.loadedDeviceName == "OpenVR"; }
