@@ -1630,58 +1630,85 @@ namespace NSLTVR
             }
         }
 
-        // Detect if a graphic is a "black rectangle candidate" - full-screen/backdrop quad with near-black color and high alpha
+        // Detect if a graphic is a "black rectangle candidate" - a large,
+        // full-bleed near-black fade quad under a transition root
+        // (OverlayCanvas / UiLoadingScreen). Used only in Opaque mode when
+        // SuppressBlackRectanglesInOpaque is enabled. Detection is purely
+        // geometric + color based: mid-fade quads (e.g. Fadeground at
+        // alpha ~0.22) and names that do not contain screen/backdrop/
+        // overlay/black still match, while preserved tip-dialog / gear /
+        // dialogue / HUD / pause graphics are excluded by name and the
+        // ancestor walk confines matches to the two transition roots.
         private static bool IsBlackRectangleCandidate(UnityEngine.UI.Graphic g)
         {
             if (g == null) return false;
-            
+
             // Only check Image components (Text is handled separately)
             if (!(g is UnityEngine.UI.Image)) return false;
-            
-            var img = (UnityEngine.UI.Image)g;
-            
+
             // Safely access color (guard against null/destroyed objects)
             Color c;
-            try { c = img.color; }
+            try { c = ((UnityEngine.UI.Image)g).color; }
             catch { return false; }
-            
-            // Check if color is near-black with high alpha
-            bool isNearBlack = c.r < 0.1f && c.g < 0.1f && c.b < 0.1f;
-            bool hasHighAlpha = c.a > 0.8f;
-            
-            if (!isNearBlack || !hasHighAlpha) return false;
-            
+
+            // Near-black with any visible alpha: mid-fade quads (alpha
+            // ~0.22) must match, not just fully-opaque ones.
+            if (!(c.r < 0.1f && c.g < 0.1f && c.b < 0.1f)) return false;
+            if (!(c.a > 0.05f)) return false;
+
+            string path;
+            try { path = PathOf(g.transform); }
+            catch { return false; }
+
+            // Preserved graphics: never suppress, even if large/near-black.
+            if (path.IndexOf("TipDialogText", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("TipDialogBackground", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("TipDialogImage", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("GearSpinner", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("GearLogoGradient", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("GearLogo", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("DialogueScreen", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("Pause", StringComparison.OrdinalIgnoreCase) >= 0
+                || path.IndexOf("HUD", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            // Confine to the two transition roots only, so unrelated
+            // canvases (HUD, pause menus, dialogue) are never mutated.
+            bool underTransitionRoot = false;
+            for (var t = g.transform.parent; t != null; t = t.parent)
+            {
+                if (t.name == "OverlayCanvas"
+                    || t.name.IndexOf("LoadingScreen", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    underTransitionRoot = true;
+                    break;
+                }
+            }
+            if (!underTransitionRoot) return false;
+
             // Safely access RectTransform (guard against null/destroyed objects)
             RectTransform rt;
             try { rt = g.rectTransform; }
             catch { return false; }
-            
+
             if (rt == null) return false;
-            
+
+            // Full-bleed anchors (0,0)-(1,1) cover the whole parent canvas
+            // regardless of the rect size reported in canvas units.
+            bool fullBleed = Mathf.Abs(rt.anchorMin.x) < 0.01f
+                && Mathf.Abs(rt.anchorMin.y) < 0.01f
+                && Mathf.Abs(rt.anchorMax.x - 1f) < 0.01f
+                && Mathf.Abs(rt.anchorMax.y - 1f) < 0.01f;
+            if (fullBleed) return true;
+
             Rect rect;
             try { rect = rt.rect; }
             catch { return false; }
-            
-            float width = rect.width;
-            float height = rect.height;
-            
-            // Consider it a black rectangle if it's reasonably large (likely a backdrop)
-            // Threshold: at least 200x200 pixels (adjustable based on testing)
-            bool isLargeQuad = width >= 200f && height >= 200f;
-            
-            // Alternative: check if name/path suggests it's a screen/backdrop
-            // Only match if paired with near-black high-alpha traits (already checked above)
-            string path;
-            try { path = PathOf(g.transform); }
-            catch { return false; }
-            
-            bool hasScreenName = path.IndexOf("screen", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 path.IndexOf("backdrop", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 path.IndexOf("overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 path.IndexOf("black", StringComparison.OrdinalIgnoreCase) >= 0;
-            
-            // Require BOTH large quad AND name match to avoid false positives from broad "overlay"/"screen" names
-            return isLargeQuad && hasScreenName;
+
+            // Otherwise require a reasonably large quad (likely a backdrop).
+            return rect.width >= 200f && rect.height >= 200f;
         }
 
         // Applies the current TransitionOverlayMode to the loading-screen
@@ -1742,32 +1769,36 @@ namespace NSLTVR
             if (IsWine) { UpdateLoadingOverlayWine(want, headPos, headRot); return; }
             if (want && !_overlayShown)
             {
-                PlaceOverlay(headPos, headRot);   // in front of you, level, a bit beyond the panel (seated space)
-                
-                // Re-apply alpha and texture bounds before showing overlay
-                OpenVR.Overlay.SetOverlayAlpha(s_overlay, 1f);
-                var b = new VRTextureBounds_t { uMin = 0f, uMax = 1f, vMin = 1f, vMax = 0f };
-                OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
-                
-                var se = OpenVR.Overlay.ShowOverlay(s_overlay);
-                // Only trust _overlayShown once the texture upload has
-                // actually succeeded (render thread, event 3). ShowOverlay
-                // alone does not prove the overlay carries a valid image;
-                // until then PlacePanel keeps _panel visible. The upload
-                // event is issued below on this same call, so a successful
-                // upload flips the flag on the next frame.
-                _overlayShown = se == EVROverlayError.None && OverlayTextureUploadedForCurrentPointer();
-                if (se != EVROverlayError.None)
+                // Defer ShowOverlay until the render-thread upload for the
+                // current pointer generation has actually succeeded. Showing
+                // first would flash the overlay (nearer than _panel) with an
+                // un-uploaded/black texture over the still-visible panel.
+                // The upload event is issued below on this same call, so a
+                // successful upload lets the next frame show the overlay;
+                // until then PlacePanel keeps _panel visible as fallback.
+                if (!OverlayTextureUploadedForCurrentPointer())
                 {
-                    Plugin.Log.LogWarning("OWNVR ShowOverlay failed: " + se);
-                }
-                else if (!OverlayTextureUploadedForCurrentPointer())
-                {
-                    Plugin.Log.LogInfo("OWNVR loading overlay shown, awaiting texture upload");
+                    Plugin.Log.LogInfo("OWNVR loading overlay awaiting texture upload");
                 }
                 else
                 {
-                    Plugin.Log.LogInfo("OWNVR loading overlay shown");
+                    PlaceOverlay(headPos, headRot);   // in front of you, level, a bit beyond the panel (seated space)
+
+                    // Re-apply alpha and texture bounds before showing overlay
+                    OpenVR.Overlay.SetOverlayAlpha(s_overlay, 1f);
+                    var b = new VRTextureBounds_t { uMin = 0f, uMax = 1f, vMin = 1f, vMax = 0f };
+                    OpenVR.Overlay.SetOverlayTextureBounds(s_overlay, ref b);
+
+                    var se = OpenVR.Overlay.ShowOverlay(s_overlay);
+                    _overlayShown = se == EVROverlayError.None;
+                    if (se != EVROverlayError.None)
+                    {
+                        Plugin.Log.LogWarning("OWNVR ShowOverlay failed: " + se);
+                    }
+                    else
+                    {
+                        Plugin.Log.LogInfo("OWNVR loading overlay shown");
+                    }
                 }
             }
             else if (!want && _overlayShown)
